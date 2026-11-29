@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -378,37 +377,39 @@ func TestStopUntrackedGameUsesStopProcessName(t *testing.T) {
 		t.Skip("test uses Unix process-name lookup")
 	}
 
-	tempDir, err := os.MkdirTemp("", "gabs_untracked_stop_test")
+	if os.Getenv("GABS_TEST_UNTRACKED_STOP_CHILD") == "1" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+
+	processName := "gabs-stop-test"
+	processPath := filepath.Join(t.TempDir(), processName)
+	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(tempDir)
-
-	processName := "gabs-stop-fallback"
-	processPath := filepath.Join(tempDir, processName)
-	if err := os.Symlink("/bin/sleep", processPath); err != nil {
-		t.Fatalf("failed to create process-name symlink: %v", err)
+	binary, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(processPath, binary, 0o700); err != nil {
+		t.Fatal(err)
 	}
 
-	cmd := exec.Command(processPath, "30")
+	cmd := exec.Command(processPath, "-test.run=^TestStopUntrackedGameUsesStopProcessName$")
+	cmd.Env = append(os.Environ(), "GABS_TEST_UNTRACKED_STOP_CHILD=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("failed to start test process: %v", err)
 	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		<-exited
 	})
-
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		if err := cmd.Process.Signal(syscall.Signal(0)); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("test process %q never became alive", processName)
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
 
 	logger := util.NewLogger("info")
 	server := NewServerForTesting(t, logger)
@@ -424,15 +425,10 @@ func TestStopUntrackedGameUsesStopProcessName(t *testing.T) {
 		t.Fatalf("expected untracked game stop to use stopProcessName, got: %v", err)
 	}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for {
-		if out, err := exec.Command("pgrep", "-x", processName).Output(); err != nil || strings.TrimSpace(string(out)) == "" {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("test process %q was still running after stopGame fallback", processName)
-		}
-		time.Sleep(25 * time.Millisecond)
+	select {
+	case <-exited:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("test process %q was still running after stopGame fallback", processName)
 	}
 }
 

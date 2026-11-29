@@ -15,7 +15,11 @@ temp file + rename, 0600; directory 0700). The full field contract:
   never counts as workload liveness, a workload PID is authoritative;
 - `spawnState` (`preflight|spawning|spawned|failed`);
 - workload PID + start-time fingerprint (when available) and `adopted`
-  flag;
+  flag. On Windows, an authenticated IPv4 loopback connection may identify a
+  descendant of a `DirectPath` launcher. GABS uses the socket owner reported
+  by Windows and verifies the process ancestry against the launch fingerprint
+  before replacing the workload PID. The controller retains the original
+  child handle for reaping. If verification fails, the existing claim remains;
 - the per-launch `contextDelivery` verdict (per-channel and overall, with
   unknown/unverifiable reasons) once reported, so `games_status` renders
   it after a restart without re-deriving or silently downgrading it;

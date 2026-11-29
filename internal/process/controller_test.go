@@ -267,19 +267,27 @@ func TestFindProcessesByNameMatchesLinuxLongExecutableBasename(t *testing.T) {
 		t.Skip("test covers Linux /proc process-name lookup")
 	}
 
-	tempDir, err := os.MkdirTemp("", "gabs_process_name_test")
+	if os.Getenv("GABS_TEST_PROCESS_NAME_CHILD") == "1" {
+		time.Sleep(30 * time.Second)
+		return
+	}
+
+	processName := "gabs-long-process-fixture"
+	processPath := filepath.Join(t.TempDir(), processName)
+	executable, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(tempDir)
-
-	processName := "gabs-stop-fallback"
-	processPath := filepath.Join(tempDir, processName)
-	if err := os.Symlink("/bin/sleep", processPath); err != nil {
-		t.Fatalf("failed to create process-name symlink: %v", err)
+	binary, err := os.ReadFile(executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(processPath, binary, 0o700); err != nil {
+		t.Fatal(err)
 	}
 
-	cmd := exec.Command(processPath, "30")
+	cmd := exec.Command(processPath, "-test.run=^TestFindProcessesByNameMatchesLinuxLongExecutableBasename$")
+	cmd.Env = append(os.Environ(), "GABS_TEST_PROCESS_NAME_CHILD=1")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("failed to start test process: %v", err)
 	}

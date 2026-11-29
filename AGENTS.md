@@ -47,8 +47,9 @@ must not be updated ahead of the code.
 
 ## Working Rules
 
-- Build with `make build` after Go source changes.
-- Run `go test ./...` after behavior changes.
+- Run `make verify` after Go changes and before a release. It builds, runs the Go tests,
+  and scans public docs. Full logs go to `.logs/`.
+- Publish GitHub releases with the Release GABS Binaries workflow after Tests passes.
 - Keep public MCP tool names strict-safe by default; dotted names are accepted
   as compatibility aliases.
 - Prefer `games_tool_names`, `games_tool_detail`, and `games_call_tool` for
