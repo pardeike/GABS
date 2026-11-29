@@ -1267,6 +1267,12 @@ contract, not a scratchpad.
 
 ## Deviations
 
+- Windows direct launches can run a launcher and the bridge workload in
+  separate processes. The attachment path can adopt the verified local
+  socket owner as the workload. See design/07 for the evidence required.
+  The Windows integration checks for the socket owner and the original
+  launch fingerprint live in `internal/process/workload_peer_windows_test.go`.
+
 - 2026-07-26, post-M3, design/README "Compatibility promises" + design/12
   ("No schema version bump"): the promise that a profile-enabled config must not
   be used with a pre-profile binary was recorded as a **release-notes item, not a

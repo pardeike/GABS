@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	goruntime "runtime"
 	"sync"
 	"time"
@@ -165,6 +166,22 @@ func (c *Client) Connect(ctx context.Context, addr string, token string, backoff
 	}
 
 	return nil
+}
+
+// AuthenticatedTCPAddresses returns the two endpoints of the live GABP
+// connection. An address from the welcome payload is not process evidence.
+func (c *Client) AuthenticatedTCPAddresses() (local, remote netip.AddrPort) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if !c.connected || !c.authenticated || c.conn == nil {
+		return local, remote
+	}
+	from, okFrom := c.conn.LocalAddr().(*net.TCPAddr)
+	to, okTo := c.conn.RemoteAddr().(*net.TCPAddr)
+	if !okFrom || !okTo {
+		return local, remote
+	}
+	return from.AddrPort(), to.AddrPort()
 }
 
 func (c *Client) handshake() error {

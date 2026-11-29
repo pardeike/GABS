@@ -128,6 +128,8 @@ func (s *Server) recordBridgeAttachment(gameID string, client *gabp.Client, endp
 		return bridgeAttachmentRef{}, errAttachmentSuperseded
 	}
 	lease := s.runtimeOwnerLeaseDuration()
+	local, remote := client.AuthenticatedTCPAddresses()
+	peerPID := process.LocalTCPPeerPID(local, remote)
 
 	var launchID string
 	promotedToActive := false
@@ -147,6 +149,18 @@ func (s *Server) recordBridgeAttachment(gameID string, client *gabp.Client, endp
 		}
 		if st.Endpoint.Port != endpointPort || st.Endpoint.Token != endpointToken {
 			return errStaleAttachmentCredential
+		}
+		// Only adopt the OS-identified descendant of this exact launch.
+		// The controller still retains its direct-child handle for reaping.
+		if st.Source == process.SourceGABS && st.LaunchMode == "DirectPath" &&
+			st.SpawnState == process.SpawnStateSpawned && st.PIDRole == process.PIDRoleWorkload &&
+			(st.Operation == nil || st.Operation.Action == process.OperationActionStart) {
+			if start := process.WorkloadDescendantStart(peerPID, st.GamePID, st.PIDStartTime); start != 0 &&
+				process.LocalTCPPeerPID(local, remote) == peerPID {
+				s.log.Infow("adopted bridge workload behind launch wrapper", "gameId", gameID,
+					"launcherPid", st.GamePID, "workloadPid", peerPID)
+				st.GamePID, st.PIDStartTime, st.Adopted = peerPID, start, true
+			}
 		}
 		launchID = st.LaunchID
 		st.Attachment = &process.RuntimeAttachment{
