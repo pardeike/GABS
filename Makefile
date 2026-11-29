@@ -40,6 +40,18 @@ test:
 genericity:
 	./scripts/genericity-scan.sh
 
+# Build and check a release candidate with quiet output.
+.PHONY: verify
+verify:
+	@mkdir -p .logs
+	@set -e; for step in build test genericity; do \
+		log=".logs/verify-$$step.log"; \
+		if ! $(MAKE) --no-print-directory "$$step" >"$$log" 2>&1; then \
+			printf '%s failed. Full log: %s\n' "$$step" "$$log" >&2; \
+			tail -n 40 "$$log" >&2; exit 1; \
+		fi; \
+	done; printf 'ok\n'
+
 # Clean build artifacts
 .PHONY: clean
 clean:
@@ -73,6 +85,7 @@ help:
 	@echo "  build        - Build the GABS binary with version information"
 	@echo "  build-debug  - Build with debug symbols"
 	@echo "  test         - Run all tests"
+	@echo "  verify       - Build, run tests, and scan public docs with local logs"
 	@echo "  clean        - Remove build artifacts"
 	@echo "  install      - Install the binary"
 	@echo "  version-info - Show version information that would be embedded"
