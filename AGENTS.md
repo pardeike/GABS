@@ -1,94 +1,116 @@
-# GABS Agent Guide
+# GABS
 
 GABS is a generic Game Agent Bridge Server. It starts configured local games,
 tracks their lifecycle, connects to GABP-compatible game-side bridges, and
 exposes a stable MCP surface for AI clients.
 
-Keep GABS generic. Do not bake a specific game, bridge package, local setup,
-store app ID, process name, or tool namespace into runtime behavior, docs,
-examples, tests, or skills unless the test is explicitly about accepting
-arbitrary user-provided names. Prefer neutral examples such as `factory`,
-`adventure`, `ExampleGameBridge`, `GameName.exe`, and `123456`.
+## What we never compromise on
 
-Avoid legacy game-package-extension wording in public GABS surfaces. Use `game-side bridge`,
-`GABP bridge`, `game integration`, or `bridge integration` depending on context.
+### 1. Generic by default
 
-## Architecture
+GABS serves any game. Keep a specific game, bridge package, local setup, store
+app ID, process name, or tool namespace out of runtime behavior, docs,
+examples, tests, and skills. The one exception is a test that proves GABS
+accepts arbitrary user-provided names. Use neutral examples: `factory`,
+`adventure`, `ExampleGameBridge`, `GameName.exe`, `123456`.
 
-GABS has two server/client roles:
+In public surfaces, say `game-side bridge`, `GABP bridge`, `game integration`,
+or `bridge integration`, whichever fits. Legacy game-package-extension wording
+stays out.
 
-- MCP layer: GABS is the MCP server for AI clients.
-- GABP layer: the game-side bridge is the GABP server, and GABS is the GABP
+### 2. Protocol signals over special cases
+
+When a local bridge needs special treatment, ask what generic protocol signal
+GABS should consume. Add metadata, tags, config, or a protocol capability, then
+document the generic contract and add a regression test with neutral names.
+
+### 3. A stable MCP surface
+
+Public MCP tool names are strict-safe by default; dotted names are accepted as
+compatibility aliases. Mirrored game tools go through `games_tool_names`,
+`games_tool_detail`, and `games_call_tool`, so the public `tools/list` stays
+steady.
+
+## Terminology
+
+GABS plays two roles:
+
+- **MCP layer:** GABS is the MCP server for AI clients.
+- **GABP layer:** the game-side bridge is the GABP server; GABS is the GABP
   client.
 
-The game-side bridge should read runtime connection data from environment
-variables first:
+## Bridge runtime contract
+
+The game-side bridge reads its connection data from environment variables
+first:
 
 - `GABP_SERVER_PORT`
 - `GABP_TOKEN`
 - `GABS_GAME_ID`
-- `GABS_BRIDGE_PATH` as endpoint-cache/debug metadata only
+- `GABS_BRIDGE_PATH`, endpoint-cache/debug metadata only
 
 `runtime.json` belongs to GABS ownership coordination. Game-side bridge code
-must ignore it.
+ignores it.
 
-## Launch Profiles Work
+## Attention gate
 
-The `design/` folder is the binding, implementation-final specification for
-the launch-profiles feature (issue #66): named launch contexts, declared
-launch inputs, lifecycle hooks, hot config reload, and the supporting
-runtime/liveness model. When implementing or reviewing that work, start at
-`design/README.md` and track state in `design/PROGRESS.md` — its
-test-driven protocol (spec → failing tests → implementation → same-commit
-progress update) is mandatory. Rejected alternatives live in
-`design/12-rationale.md`; do not re-add them. Until a design section is
-implemented, the docs in `docs/` describe current released behavior and
-must not be updated ahead of the code.
-
-## Working Rules
-
-- Run `make verify` after Go changes and before a release. It builds, runs the Go tests,
-  and scans public docs. Full logs go to `.logs/`.
-- Publish GitHub releases with the Release GABS Binaries workflow after Tests passes.
-- Keep public MCP tool names strict-safe by default; dotted names are accepted
-  as compatibility aliases.
-- Prefer `games_tool_names`, `games_tool_detail`, and `games_call_tool` for
-  mirrored game tools instead of relying on dynamic public `tools/list` churn.
-- If startup or reconnect behavior changes, verify `games_status` structured
-  diagnostics and `nextActions`.
-- If public docs or skills change, scan `README.md`, `docs/*`,
-  `skills/gabs-mcp/SKILL.md`, `example-config.json`, and `AGENTS.md` for
-  setup-specific names before finishing.
-
-## Attention Gate
-
-GABP v1.1 bridges may expose `attention/current` and `attention/ack`. When a
+GABP v1.1 bridges may expose `attention/current` and `attention/ack`. While a
 blocking attention item is open, GABS blocks normal game-bound calls until the
 agent reviews and acknowledges it.
 
-Do not hardcode bridge-specific diagnostic tool names in GABS. A bridge can
-mark observation tools with generic tags in `tools/list`, and GABS will use
-those tags to decide whether a tool may bypass the attention gate.
+Bridges mark observation tools with generic tags in `tools/list`; GABS uses
+those tags to let a tool bypass the gate. Bridge-specific diagnostic tool names
+stay out of GABS. Recognized bypass tags: `attention-bypass`, `diagnostic`,
+`diagnostics`, `health`, `lifecycle`, `observation`, `read-only`, `status`,
+`telemetry`.
 
-Recognized attention-bypass tags include:
-
-- `attention-bypass`
-- `diagnostic`
-- `diagnostics`
-- `health`
-- `lifecycle`
-- `observation`
-- `read-only`
-- `status`
-- `telemetry`
-
-Name-based fallback is intentionally generic and only looks for broad
+The name-based fallback is deliberately broad and generic: it looks only for
 diagnostic/lifecycle tokens such as `status`, `logs`, `operation`, `health`,
 `ping`, `ready`, and `idle`.
 
-## Future-Proofing
+## Launch profiles work
 
-When a local bridge needs special treatment, first ask what generic protocol
-signal GABS should consume. Add metadata, tags, config, or a protocol capability
-instead of matching that bridge's names. Then document the generic contract and
-add a regression test that uses neutral example names.
+`design/` is the binding, implementation-final spec for launch profiles
+(issue #66): named launch contexts, declared launch inputs, lifecycle hooks,
+hot config reload, and the runtime/liveness model behind them.
+
+- Start at [design/README.md](design/README.md) and track state in
+  [design/PROGRESS.md](design/PROGRESS.md). Its test-driven protocol (spec →
+  failing tests → implementation → same-commit progress update) is mandatory.
+- Rejected alternatives live in [design/12-rationale.md](design/12-rationale.md).
+  Leave them rejected.
+- Until a design section ships, `docs/` describes current released behavior.
+  Update it alongside the code, not ahead of it.
+
+## Verifying
+
+- After Go changes, run `make verify`. It builds, runs the Go tests, and scans
+  public docs for setup-specific names. Full logs go to `.logs/`.
+- If startup or reconnect behavior changes, check `games_status` structured
+  diagnostics and `nextActions`.
+- If public docs or skills change, scan `README.md`, `docs/*`,
+  `skills/gabs-mcp/SKILL.md`, `example-config.json`, and `AGENTS.md` for
+  setup-specific names.
+
+## Releases
+
+Run `make verify` first. Publish GitHub releases with the **Release GABS
+Binaries** workflow after **Tests** passes.
+
+## Where code lives
+
+- `cmd/gabs` - CLI entry point and game lifecycle commands.
+- `cmd/mcptest` - manual MCP test client.
+- `internal/mcp` - MCP server (stdio and HTTP), tool names, attention gate,
+  GABP connector.
+- `internal/gabp` - GABP client and attention protocol.
+- `internal/mirror` - mirrors game-side tools onto the MCP surface.
+- `internal/lifecycle` - start/stop/status state machine.
+- `internal/process` - launching, liveness, runtime state, hooks, recovery.
+- `internal/config` - game config, profiles, bridge config, locks, paths.
+- `internal/launch` - launch resolution and static checks.
+- `internal/steam` - Steam launch and readiness.
+- `docs/` - user-facing docs for released behavior.
+- `skills/gabs-mcp` - the agent skill shipped with GABS.
+- `scripts/genericity-scan.sh` - the public-surface name scan behind
+  `make verify`.
