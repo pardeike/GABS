@@ -31,6 +31,26 @@ compatibility aliases. Mirrored game tools go through `games_tool_names`,
 `games_tool_detail`, and `games_call_tool`, so the public `tools/list` stays
 steady.
 
+## A note from Steven
+
+I like ambitious ideas, simple systems, and software that feels obvious. Do not
+preserve complexity just because it already exists. Do not introduce machinery
+because it looks architecturally impressive. Understand the real constraint,
+then fight for the smallest model that makes the correct behavior unsurprising.
+
+Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to
+honor the dev's intent in both a minimal and realistic fashion.
+
+The rest of this document is meant to help you navigate the codebase and make
+changes effectively. Think of these instructions less as "hard rules", more as
+"good defaults". The developer's preferences should be able to override
+anything here.
+
+Of note: Most GABS contributions will come from T3 Code, often controlled
+remotely. This means you should be careful about accessing data, killing dev
+servers, and other things that may damage the T3 Code session or the GABS
+instance that the contributor is using.
+
 ## Terminology
 
 GABS plays two roles:
