@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -678,5 +679,61 @@ func TestPublishWelcomeWhenConnectedAuthenticates(t *testing.T) {
 	}
 	if c.observed == nil || !haveReport {
 		t.Fatal("a connected handshake must record the observed report")
+	}
+}
+
+func TestClientDrainEventsPreservesOrderAndWaits(t *testing.T) {
+	c := NewClient(util.NewLogger("error"))
+	defer c.Close()
+
+	var mu sync.Mutex
+	var got []int
+	c.mu.Lock()
+	c.eventHandlers["attention/opened"] = []EventHandler{
+		func(_ string, seq int, _ interface{}) {
+			if seq == 1 {
+				time.Sleep(15 * time.Millisecond)
+			}
+			mu.Lock()
+			got = append(got, seq)
+			mu.Unlock()
+		},
+	}
+	c.mu.Unlock()
+
+	for seq := 1; seq <= 3; seq++ {
+		c.handleEvent(&util.GABPMessage{
+			Type:    "event",
+			Channel: "attention/opened",
+			Seq:     seq,
+		})
+	}
+
+	if !c.DrainEvents(2 * time.Second) {
+		t.Fatal("expected DrainEvents to return true once queued events finished")
+	}
+
+	mu.Lock()
+	if len(got) != 3 || got[0] != 1 || got[1] != 2 || got[2] != 3 {
+		mu.Unlock()
+		t.Fatalf("expected FIFO drained events [1 2 3], got %v", got)
+	}
+	mu.Unlock()
+
+	// Verify timeout returns false while a handler is still blocked.
+	block := make(chan struct{})
+	c.mu.Lock()
+	c.eventHandlers["attention/updated"] = []EventHandler{
+		func(_ string, _ int, _ interface{}) { <-block },
+	}
+	c.mu.Unlock()
+	c.handleEvent(&util.GABPMessage{Type: "event", Channel: "attention/updated", Seq: 4})
+	if c.DrainEvents(20 * time.Millisecond) {
+		close(block)
+		t.Fatal("expected DrainEvents to return false when handler blocks past timeout")
+	}
+	close(block)
+	if !c.DrainEvents(2 * time.Second) {
+		t.Fatal("expected DrainEvents to return true after blocked handler unblocks")
 	}
 }

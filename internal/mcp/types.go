@@ -152,16 +152,6 @@ type ResourcesReadResult struct {
 
 // Helper functions for creating messages
 
-// NewRequest creates a new JSON-RPC request message
-func NewRequest(id interface{}, method string, params interface{}) *Message {
-	return &Message{
-		JSONRPC: "2.0",
-		ID:      id,
-		Method:  method,
-		Params:  params,
-	}
-}
-
 // NewResponse creates a new JSON-RPC response message
 func NewResponse(id interface{}, result interface{}) *Message {
 	return &Message{

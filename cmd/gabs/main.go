@@ -65,6 +65,10 @@ func main() {
 		usage()
 		return
 	}
+	if subcmd == "-v" || subcmd == "--version" {
+		fmt.Printf("%s %s (%s)\n", "gabs", version.Get(), version.GetCommit())
+		return
+	}
 
 	var remainingArgs []string
 	var transport string

@@ -63,7 +63,7 @@ func Classify(code string, ctx ClassifyContext) Classification {
 	// running) or was interrupted is likewise a state situation to resolve.
 	case "already_running", "blocked_unknown_state", "external_instance_detected",
 		"operation_in_progress", "termination_unverified", "action_succeeded_running",
-		"interrupted":
+		"interrupted", "game_exited", "bridge_pending", "bridge_not_connected":
 		return Classification{Class: CauseState}
 
 	// environment — host/store/network state; config edits cannot fix it.

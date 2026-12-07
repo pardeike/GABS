@@ -181,22 +181,6 @@ func gameStateDiagnosticMessage(statusItem map[string]interface{}) string {
 	return message
 }
 
-func (b bridgeFileDiagnostic) structured() map[string]interface{} {
-	item := map[string]interface{}{
-		"present": b.Present,
-		"path":    b.Path,
-	}
-	if b.Error != "" {
-		item["error"] = b.Error
-	}
-	if b.Present {
-		item["port"] = b.Port
-		item["gameId"] = b.GameID
-		item["tokenFingerprint"] = tokenFingerprint(b.Token)
-	}
-	return item
-}
-
 func (p processEnvDiagnostic) structured() map[string]interface{} {
 	item := map[string]interface{}{
 		"present":  p.Present,
@@ -205,27 +189,15 @@ func (p processEnvDiagnostic) structured() map[string]interface{} {
 	if p.PID > 0 {
 		item["pid"] = p.PID
 	}
-	if p.Error != "" {
+	// On Windows, process environment inspection is never supported; omit the
+	// expected platform note from healthy diagnostics to avoid noise.
+	if p.Error != "" && !(runtime.GOOS == "windows" && strings.Contains(p.Error, "not supported on Windows")) {
 		item["error"] = p.Error
 	}
 	if p.Present {
 		item["port"] = p.Port
 		item["gameId"] = p.GameID
 		item["tokenFingerprint"] = tokenFingerprint(p.Token)
-	}
-	return item
-}
-
-func (l bridgeListenerDiagnostic) structured() map[string]interface{} {
-	item := map[string]interface{}{
-		"checked": l.Checked,
-		"open":    l.Open,
-	}
-	if l.Method != "" {
-		item["method"] = l.Method
-	}
-	if l.Error != "" {
-		item["error"] = l.Error
 	}
 	return item
 }

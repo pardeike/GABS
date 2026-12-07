@@ -22,28 +22,42 @@ import (
 
 // Client speaks framed GABP messages over TCP.
 type Client struct {
-	conn           net.Conn
-	writer         *util.LSPFrameWriter
-	reader         *util.LSPFrameReader
-	token          string
-	agentId        string
-	authenticated  bool
-	observed       *ObservedContext
-	capabilities   Capabilities
-	pendingReqs    map[string]chan *util.GABPMessage
-	mu             sync.RWMutex
-	log            util.Logger
-	eventHandlers  map[string][]EventHandler
-	sequences      map[string]int
-	connected      bool
-	disconnected   chan struct{}
-	disconnectErr  error
-	disconnectOnce sync.Once
-	onDisconnect   func(error)
+	conn              net.Conn
+	writer            *util.LSPFrameWriter
+	reader            *util.LSPFrameReader
+	token             string
+	agentId           string
+	authenticated     bool
+	observed          *ObservedContext
+	capabilities      Capabilities
+	pendingReqs       map[string]chan *util.GABPMessage
+	mu                sync.RWMutex
+	log               util.Logger
+	eventHandlers     map[string][]EventHandler
+	sequences         map[string]int
+	eventMu           sync.Mutex
+	eventQueue        []queuedEvent
+	eventNotify       chan struct{}
+	eventWorkerOnce   sync.Once
+	eventDispatching  bool
+	eventDrained      chan struct{}
+	eventWorkerExited bool
+	connected         bool
+	disconnected      chan struct{}
+	disconnectErr     error
+	disconnectOnce    sync.Once
+	onDisconnect      func(error)
 }
 
 // EventHandler is a function that handles events
 type EventHandler func(channel string, seq int, payload interface{})
+
+type queuedEvent struct {
+	channel  string
+	seq      int
+	payload  interface{}
+	handlers []EventHandler
+}
 
 var (
 	ErrClientNotConnected = errors.New("GABP client is not connected")
@@ -70,6 +84,7 @@ func NewClient(log util.Logger) *Client {
 		pendingReqs:   make(map[string]chan *util.GABPMessage),
 		eventHandlers: make(map[string][]EventHandler),
 		sequences:     make(map[string]int),
+		eventNotify:   make(chan struct{}, 1),
 		log:           log,
 		disconnected:  make(chan struct{}),
 	}
@@ -182,10 +197,6 @@ func (c *Client) AuthenticatedTCPAddresses() (local, remote netip.AddrPort) {
 		return local, remote
 	}
 	return from.AddrPort(), to.AddrPort()
-}
-
-func (c *Client) handshake() error {
-	return c.handshakeWithTimeout(defaultRequestTimeout)
 }
 
 func (c *Client) handshakeWithTimeout(timeout time.Duration) error {
@@ -368,11 +379,138 @@ func (c *Client) handleResponse(msg *util.GABPMessage) {
 
 func (c *Client) handleEvent(msg *util.GABPMessage) {
 	c.mu.RLock()
-	handlers := c.eventHandlers[msg.Channel]
+	rawHandlers := c.eventHandlers[msg.Channel]
+	var handlers []EventHandler
+	if len(rawHandlers) > 0 {
+		handlers = append([]EventHandler(nil), rawHandlers...)
+	}
 	c.mu.RUnlock()
 
-	for _, handler := range handlers {
-		go handler(msg.Channel, msg.Seq, msg.Payload)
+	if len(handlers) == 0 {
+		return
+	}
+
+	c.eventWorkerOnce.Do(func() {
+		go c.dispatchEvents()
+	})
+
+	c.eventMu.Lock()
+	if c.eventWorkerExited {
+		c.eventMu.Unlock()
+		return
+	}
+	c.eventQueue = append(c.eventQueue, queuedEvent{
+		channel:  msg.Channel,
+		seq:      msg.Seq,
+		payload:  msg.Payload,
+		handlers: handlers,
+	})
+	c.eventMu.Unlock()
+
+	select {
+	case c.eventNotify <- struct{}{}:
+	default:
+	}
+}
+
+// DrainEvents waits until all GABP events already enqueued (or currently
+// executing) on the single event worker have finished running, up to timeout.
+// Returns true if the queue drained (or no worker is running), false if timeout
+// expired while events were still pending. If timeout <= 0, DrainEvents waits
+// without a deadline. In steady state with no pending events it takes a single
+// mutex check. Must not be called from inside an EventHandler.
+func (c *Client) DrainEvents(timeout time.Duration) bool {
+	if c == nil {
+		return true
+	}
+	var deadline <-chan time.Time
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		c.eventMu.Lock()
+		if c.eventWorkerExited || (len(c.eventQueue) == 0 && !c.eventDispatching) {
+			c.eventMu.Unlock()
+			return true
+		}
+		if c.eventDrained == nil {
+			c.eventDrained = make(chan struct{})
+		}
+		ch := c.eventDrained
+		c.eventMu.Unlock()
+
+		if deadline == nil && timeout > 0 {
+			timer = time.NewTimer(timeout)
+			deadline = timer.C
+		}
+		select {
+		case <-ch:
+		case <-deadline:
+			return false
+		}
+	}
+}
+
+// dispatchEvents delivers queued GABP events strictly in TCP arrival order on
+// a single worker goroutine so messageHandler never blocks on handlers and
+// handlers never observe out-of-order lifecycle transitions (e.g. cleared
+// overtaking opened).
+func (c *Client) dispatchEvents() {
+	for {
+		for {
+			c.eventMu.Lock()
+			if len(c.eventQueue) == 0 {
+				c.eventDispatching = false
+				if c.eventDrained != nil {
+					close(c.eventDrained)
+					c.eventDrained = nil
+				}
+				c.eventMu.Unlock()
+				break
+			}
+			c.eventDispatching = true
+			ev := c.eventQueue[0]
+			c.eventQueue[0] = queuedEvent{}
+			c.eventQueue = c.eventQueue[1:]
+			if len(c.eventQueue) == 0 {
+				c.eventQueue = nil
+			}
+			c.eventMu.Unlock()
+
+			for _, handler := range ev.handlers {
+				handler(ev.channel, ev.seq, ev.payload)
+			}
+		}
+
+		select {
+		case <-c.eventNotify:
+		case <-c.disconnected:
+			// Drain any events already enqueued before disconnect, then exit.
+			c.eventMu.Lock()
+			remaining := c.eventQueue
+			c.eventQueue = nil
+			if len(remaining) > 0 {
+				c.eventDispatching = true
+			}
+			c.eventMu.Unlock()
+			for _, ev := range remaining {
+				for _, handler := range ev.handlers {
+					handler(ev.channel, ev.seq, ev.payload)
+				}
+			}
+			c.eventMu.Lock()
+			c.eventDispatching = false
+			c.eventWorkerExited = true
+			if c.eventDrained != nil {
+				close(c.eventDrained)
+				c.eventDrained = nil
+			}
+			c.eventMu.Unlock()
+			return
+		}
 	}
 }
 

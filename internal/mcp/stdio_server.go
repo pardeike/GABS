@@ -44,8 +44,10 @@ type Server struct {
 	gameResources     map[string][]string      // Track which resources belong to which games
 	gabpClients       map[string]*gabp.Client  // Track GABP connections per game
 	gabpAttention     map[string]*gameAttentionState
+	attentionRPCMu    map[string]*sync.Mutex // Per-game serialization for attention/current and attention/ack RPCs
 	gabpDisconnects   map[string]gabpDisconnectRecord
 	bridgeAttachments map[string]bridgeAttachmentRef // Current persisted attachment identity per game (lazy-init)
+	claimCache        map[string]cachedRuntimeClaim  // Stat-validated hot-path cache for runtime.json
 	starter           *process.SerializedStarter     // Serialized process starter
 	gamesConfig       *config.GamesConfig
 	instanceID        string
@@ -80,9 +82,7 @@ type gabpDisconnectRecord struct {
 
 var serverInstanceCounter uint64
 
-const ServerInstructions = `GABS controls configured local games and mirrors connected GABP bridge tools into MCP. Start with games_list or games_status, then use games_start or games_connect with gameId.
-For game-specific actions, call games_tool_names with brief=true, inspect one tool with games_tool_detail, then invoke it through games_call_tool.
-Prefer strict-safe tool names such as games_start; dotted aliases remain accepted. Public tools/list is kept stable and core-only, so retry games_tool_names or connect before assuming a bridge tool is missing.`
+const ServerInstructions = `GABS manages configured local games and proxies GABP bridge tools. Public tools/list stays core-only; game tools live behind games_tool_names, games_tool_detail (supports batch tools:[...]), and games_call_tool. Start with games_status or games_start, then discover and call game tools.`
 
 // ToolHandler represents a tool handler function
 type ToolHandler struct {
@@ -131,6 +131,7 @@ func (s *Server) Shutdown() {
 		delete(s.gabpClients, id)
 	}
 	s.bridgeAttachments = nil
+	s.claimCache = nil
 	s.mu.Unlock()
 
 	// Close clients to unblock any task parked in a blocking read/RPC, then
@@ -231,6 +232,7 @@ func (s *Server) saveRuntimeOwnerLease(game config.GameConfig, state *process.Ru
 			}
 			return nil, err
 		}
+		s.invalidateRuntimeClaimCache(game.ID)
 		return updated, nil
 	}
 
@@ -270,6 +272,7 @@ func (s *Server) saveRuntimeOwnerLease(game config.GameConfig, state *process.Ru
 	if err := process.SaveRuntimeState(game.ID, s.configDir, updatedState); err != nil {
 		return nil, err
 	}
+	s.invalidateRuntimeClaimCache(game.ID)
 	return &updatedState, nil
 }
 
@@ -302,6 +305,7 @@ func (s *Server) restoreRuntimeOwnerAfterFailedConnect(gameID string, previousSt
 		}); err != nil && !errors.Is(err, process.ErrFencingViolation) && !errors.Is(err, process.ErrNoRuntimeClaim) {
 			s.log.Warnw("failed to restore runtime ownership after connect failure", "gameId", gameID, "error", err)
 		}
+		s.invalidateRuntimeClaimCache(gameID)
 		return
 	}
 
@@ -309,6 +313,7 @@ func (s *Server) restoreRuntimeOwnerAfterFailedConnect(gameID string, previousSt
 		if err := process.RemoveRuntimeState(gameID, s.configDir); err != nil {
 			s.log.Warnw("failed to clear runtime ownership after connect failure", "gameId", gameID, "error", err)
 		}
+		s.invalidateRuntimeClaimCache(gameID)
 		return
 	}
 	if previousState.SchemaVersion >= process.RuntimeSchemaVersion {
@@ -320,6 +325,7 @@ func (s *Server) restoreRuntimeOwnerAfterFailedConnect(gameID string, previousSt
 	if err := process.SaveRuntimeState(gameID, s.configDir, *previousState); err != nil {
 		s.log.Warnw("failed to restore runtime ownership after connect failure", "gameId", gameID, "error", err)
 	}
+	s.invalidateRuntimeClaimCache(gameID)
 }
 
 func (s *Server) runtimeOwnershipBlockedResult(gameID, action string, state *process.RuntimeState) *ToolResult {
@@ -356,17 +362,39 @@ func (s *Server) runtimeOwnershipBlockedResult(gameID, action string, state *pro
 }
 
 func (s *Server) ensureRuntimeOwnershipForGameCall(gameID, action string, operationTimeout time.Duration) *ToolResult {
-	runtimeState, err := process.LoadRuntimeState(gameID, s.configDir)
-	if err != nil {
-		return &ToolResult{
-			Content: []Content{{Type: "text", Text: fmt.Sprintf("Failed to inspect runtime ownership for '%s': %v", gameID, err)}},
-			IsError: true,
+	return s.ensureRuntimeOwnershipForGameCallWithState(gameID, action, operationTimeout, nil)
+}
+
+func (s *Server) ensureRuntimeOwnershipForGameCallWithState(gameID, action string, operationTimeout time.Duration, runtimeState *process.RuntimeState) *ToolResult {
+	if runtimeState == nil {
+		var err error
+		runtimeState, err = process.LoadRuntimeState(gameID, s.configDir)
+		if err != nil {
+			return &ToolResult{
+				Content: []Content{{Type: "text", Text: fmt.Sprintf("Failed to inspect runtime ownership for '%s': %v", gameID, err)}},
+				IsError: true,
+			}
 		}
 	}
 
 	now := time.Now().UTC()
 	if process.RuntimeStateOwnedByAnotherActiveOwner(runtimeState, os.Getpid(), s.instanceID, s.runtimeOwnerLeaseDuration(), now) {
 		return s.runtimeOwnershipBlockedResult(gameID, action, runtimeState)
+	}
+
+	// Fast path: if this server already holds the active lease on disk with
+	// comfortable remaining headroom for this operation, skip the disk lock
+	// and atomic rewrite. Ownership was still freshly verified above.
+	if runtimeState != nil &&
+		runtimeState.Status == process.RuntimeStateStatusRunning &&
+		runtimeState.OwnerPID == os.Getpid() &&
+		runtimeState.OwnerInstanceID == s.instanceID {
+		leaseUntil := process.RuntimeOwnerLeaseExpiresAt(runtimeState, s.runtimeOwnerLeaseDuration())
+		needed := s.runtimeOwnerLeaseForOperation(operationTimeout)
+		remaining := leaseUntil.Sub(now)
+		if remaining >= needed/2 && remaining >= operationTimeout {
+			return nil
+		}
 	}
 
 	game := s.gameConfigForRuntimeOwnership(gameID)
@@ -419,56 +447,50 @@ func strictArgs(args map[string]interface{}, allowed ...string) *ToolResult {
 	}
 }
 
-func parseOptionalPositiveIntValue(raw interface{}, key string) (int, bool, *ToolResult) {
-	if raw == nil {
-		return 0, false, nil
-	}
-
-	var value int
+func parseIntValue(raw interface{}) (int, bool) {
 	switch typed := raw.(type) {
 	case json.Number:
 		parsed, err := strconv.ParseInt(typed.String(), 10, 0)
 		if err != nil {
-			return 0, false, &ToolResult{
-				Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
-				IsError: true,
-			}
+			return 0, false
 		}
-		value = int(parsed)
+		return int(parsed), true
 	case float64:
 		if typed != float64(int(typed)) {
-			return 0, false, &ToolResult{
-				Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
-				IsError: true,
-			}
+			return 0, false
 		}
-		value = int(typed)
+		return int(typed), true
 	case int:
-		value = typed
+		return typed, true
 	case int32:
-		value = int(typed)
+		return int(typed), true
 	case int64:
-		value = int(typed)
+		return int(typed), true
 	case string:
 		parsed, err := strconv.Atoi(strings.TrimSpace(typed))
 		if err != nil {
-			return 0, false, &ToolResult{
-				Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
-				IsError: true,
-			}
+			return 0, false
 		}
-		value = parsed
+		return parsed, true
 	default:
+		return 0, false
+	}
+}
+
+func parseOptionalPositiveIntValue(raw interface{}, key string) (int, bool, *ToolResult) {
+	if raw == nil {
+		return 0, false, nil
+	}
+	value, ok := parseIntValue(raw)
+	if !ok {
 		return 0, false, &ToolResult{
 			Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
 			IsError: true,
 		}
 	}
-
 	if value <= 0 {
 		return 0, false, nil
 	}
-
 	return value, true, nil
 }
 
@@ -571,7 +593,12 @@ func deriveMirroredToolCallTimeout(args map[string]interface{}, defaultValue tim
 	return timeout, nil
 }
 
-var maxSynchronousStartupGABPWait = 20 * time.Second
+const (
+	defaultMaxSynchronousStartupGABPWait  = 20 * time.Second
+	explicitMaxSynchronousStartupGABPWait = 45 * time.Second
+)
+
+var maxSynchronousStartupGABPWait = defaultMaxSynchronousStartupGABPWait
 
 type bridgeEndpoint struct {
 	Port   int
@@ -617,13 +644,21 @@ func bridgeEndpointInUseResult(game config.GameConfig, endpointErr *config.Bridg
 }
 
 func boundedStartupGABPWait(total time.Duration) time.Duration {
+	return boundedStartupGABPWaitForRequest(total, false)
+}
+
+func boundedStartupGABPWaitForRequest(total time.Duration, explicitTimeout bool) time.Duration {
 	if total <= 0 {
 		return 0
 	}
-	if total < maxSynchronousStartupGABPWait {
+	capWait := maxSynchronousStartupGABPWait
+	if explicitTimeout && capWait == defaultMaxSynchronousStartupGABPWait {
+		capWait = explicitMaxSynchronousStartupGABPWait
+	}
+	if total < capWait {
 		return total
 	}
-	return maxSynchronousStartupGABPWait
+	return capWait
 }
 
 func remainingStartupGABPWait(total, alreadyWaited time.Duration) time.Duration {
@@ -748,6 +783,77 @@ func (s *Server) SetAPIKey(apiKey string) {
 	s.apiKey = apiKey
 }
 
+type listedGameTool struct {
+	GameID        string
+	Tool          Tool
+	CanonicalName string
+	LocalName     string
+}
+
+const defaultMaxCallToolResultChars = 0
+
+func parseNonNegativeIntArg(raw interface{}) (int, bool) {
+	v, ok := parseIntValue(raw)
+	return v, ok && v >= 0
+}
+
+func fuzzyMatchListedTools(entries []listedGameTool, requested string, maxResults int) []listedGameTool {
+	tokenize := func(s string) map[string]struct{} {
+		parts := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+		})
+		set := make(map[string]struct{}, len(parts))
+		for _, p := range parts {
+			if len(p) >= 2 {
+				set[p] = struct{}{}
+			}
+		}
+		return set
+	}
+	reqTokens := tokenize(requested)
+	if len(reqTokens) == 0 {
+		return nil
+	}
+	type scored struct {
+		entry listedGameTool
+		score int
+	}
+	matches := make([]scored, 0, len(entries))
+	for _, e := range entries {
+		candTokens := tokenize(e.Tool.Name + " " + e.LocalName)
+		score := 0
+		for tok := range reqTokens {
+			if _, ok := candTokens[tok]; ok {
+				score += 2
+				continue
+			}
+			for ctok := range candTokens {
+				if strings.HasPrefix(ctok, tok) || strings.HasPrefix(tok, ctok) {
+					score++
+					break
+				}
+			}
+		}
+		if score > 0 {
+			matches = append(matches, scored{entry: e, score: score})
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool {
+		if matches[i].score != matches[j].score {
+			return matches[i].score > matches[j].score
+		}
+		return matches[i].entry.Tool.Name < matches[j].entry.Tool.Name
+	})
+	if len(matches) > maxResults {
+		matches = matches[:maxResults]
+	}
+	out := make([]listedGameTool, len(matches))
+	for i, m := range matches {
+		out[i] = m.entry
+	}
+	return out
+}
+
 // RegisterGameManagementTools registers the game management tools for the new architecture
 func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, backoffMin, backoffMax time.Duration) {
 	s.stripOutputSchema = gamesConfig.StripOutputSchema
@@ -762,7 +868,7 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_list tool
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.list",
-		Description: "List all configured game IDs",
+		Description: "List configured game IDs.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
@@ -837,14 +943,13 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games.show tool
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.show",
-		Description: "Show detailed configuration and validation status for a specific game",
+		Description: "Show game config, profiles, launch inputs, and warnings.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID or launch target to show details for",
+					"type": "string",
 				},
 			},
 			"required": []string{"gameId"},
@@ -976,14 +1081,14 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_status tool
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.status",
-		Description: "Check the status of one or more games using game ID or launch target",
+		Description: "Check status of one game or all configured games.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
 					"type":        "string",
-					"description": "Game ID or launch target to check (optional, checks all if not provided)",
+					"description": "Omit to check all.",
 				},
 			},
 		},
@@ -1168,30 +1273,29 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_start tool
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.start",
-		Description: "Start a configured game using game ID or launch target (e.g., Steam App ID)",
+		Description: "Start a configured game and connect its GABP bridge.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID or launch target (Steam App ID, path, etc.)",
+					"type": "string",
 				},
 				"timeout": map[string]interface{}{
 					"type":        "integer",
-					"description": "Optional total GABP startup connection budget in seconds. On macOS SteamManaged launches it independently caps the pre-spawn Steam readiness wait; after readiness succeeds the full GABP budget still applies. The MCP call waits only for a bounded initial GABP slice, then GABS continues connecting in the background.",
+					"description": "GABP startup budget in seconds (1-3600); continues in background after initial wait.",
 				},
 				"resetEndpoint": map[string]interface{}{
 					"type":        "boolean",
-					"description": "Rotate the GABS endpoint cache before launch. Use only after confirming the cached endpoint is not an already-running game-side bridge.",
+					"description": "Rotate cached endpoint before launch (confirm no bridge is already listening first).",
 				},
 				"profile": map[string]interface{}{
 					"type":        "string",
-					"description": "Optional named launch profile. Omitted selects the configured defaultProfile. Discover profiles with games_show.",
+					"description": "Named launch profile (see games_show).",
 				},
 				"launchInputs": map[string]interface{}{
 					"type":        "object",
-					"description": "Declared launch inputs (boolean/string/integer values). Only inputs declared in the game's configuration are accepted; discover them with games_show. Not a substitute for GABP tools.",
+					"description": "Declared launch inputs (see games_show).",
 				},
 			},
 			"required": []string{"gameId"},
@@ -1642,14 +1746,13 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games.stop tool
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.stop",
-		Description: "Gracefully stop a running game using game ID or launch target",
+		Description: "Gracefully stop a running game.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID or launch target to stop",
+					"type": "string",
 				},
 			},
 			"required": []string{"gameId"},
@@ -1710,14 +1813,13 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games.kill tool
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.kill",
-		Description: "Force terminate a running game using game ID or launch target",
+		Description: "Force-terminate a running game.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID or launch target to force terminate",
+					"type": "string",
 				},
 			},
 			"required": []string{"gameId"},
@@ -1771,13 +1873,6 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		}, nil
 	}, normalizationConfig)
 
-	type listedGameTool struct {
-		GameID        string
-		Tool          Tool
-		CanonicalName string
-		LocalName     string
-	}
-
 	getOptionalStringArg := func(args map[string]interface{}, key string) (string, bool, *ToolResult) {
 		raw, exists := args[key]
 		if !exists || raw == nil {
@@ -1807,55 +1902,19 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		if !exists || raw == nil {
 			return 0, false, nil
 		}
-
-		var value int
-		switch typed := raw.(type) {
-		case json.Number:
-			parsed, err := strconv.ParseInt(typed.String(), 10, 0)
-			if err != nil {
-				return 0, false, &ToolResult{
-					Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
-					IsError: true,
-				}
-			}
-			value = int(parsed)
-		case float64:
-			if typed != float64(int(typed)) {
-				return 0, false, &ToolResult{
-					Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
-					IsError: true,
-				}
-			}
-			value = int(typed)
-		case int:
-			value = typed
-		case int32:
-			value = int(typed)
-		case int64:
-			value = int(typed)
-		case string:
-			parsed, err := strconv.Atoi(strings.TrimSpace(typed))
-			if err != nil {
-				return 0, false, &ToolResult{
-					Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
-					IsError: true,
-				}
-			}
-			value = parsed
-		default:
+		value, ok := parseIntValue(raw)
+		if !ok {
 			return 0, false, &ToolResult{
 				Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be an integer", key)}},
 				IsError: true,
 			}
 		}
-
 		if value <= 0 {
 			return 0, false, &ToolResult{
 				Content: []Content{{Type: "text", Text: fmt.Sprintf("Argument '%s' must be greater than zero", key)}},
 				IsError: true,
 			}
 		}
-
 		return value, true, nil
 	}
 
@@ -1864,51 +1923,16 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		if !exists || rawCursor == nil {
 			return 0, nil
 		}
-
-		var cursor int
-		switch typed := rawCursor.(type) {
-		case json.Number:
-			parsed, err := strconv.ParseInt(typed.String(), 10, 0)
-			if err != nil {
-				return 0, &ToolResult{
-					Content: []Content{{Type: "text", Text: "Argument 'cursor' must be an integer offset or string cursor"}},
-					IsError: true,
-				}
-			}
-			cursor = int(parsed)
-		case float64:
-			if typed != float64(int(typed)) {
-				return 0, &ToolResult{
-					Content: []Content{{Type: "text", Text: "Argument 'cursor' must be an integer offset or string cursor"}},
-					IsError: true,
-				}
-			}
-			cursor = int(typed)
-		case int:
-			cursor = typed
-		case int32:
-			cursor = int(typed)
-		case int64:
-			cursor = int(typed)
-		case string:
-			if strings.TrimSpace(typed) == "" {
-				return 0, nil
-			}
-			parsed, err := strconv.Atoi(strings.TrimSpace(typed))
-			if err != nil {
-				return 0, &ToolResult{
-					Content: []Content{{Type: "text", Text: "Argument 'cursor' must be an integer offset or string cursor"}},
-					IsError: true,
-				}
-			}
-			cursor = parsed
-		default:
+		if s, ok := rawCursor.(string); ok && strings.TrimSpace(s) == "" {
+			return 0, nil
+		}
+		cursor, ok := parseIntValue(rawCursor)
+		if !ok {
 			return 0, &ToolResult{
 				Content: []Content{{Type: "text", Text: "Argument 'cursor' must be an integer offset or string cursor"}},
 				IsError: true,
 			}
 		}
-
 		if cursor < 0 {
 			return 0, &ToolResult{
 				Content: []Content{{Type: "text", Text: "Argument 'cursor' must be zero or greater"}},
@@ -1921,7 +1945,6 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 				IsError: true,
 			}
 		}
-
 		return cursor, nil
 	}
 
@@ -1994,19 +2017,37 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 			return entries
 		}
 
-		query = strings.ToLower(query)
 		prefix = strings.ToLower(prefix)
-		matchesQuery := func(value string) bool {
+		// Support multi-term OR queries separated by '|' (e.g. "save|load|ui").
+		rawTerms := strings.Split(strings.ToLower(query), "|")
+		terms := make([]string, 0, len(rawTerms))
+		for _, t := range rawTerms {
+			if t = strings.TrimSpace(t); t != "" {
+				terms = append(terms, t)
+			}
+		}
+
+		matchesTerm := func(value, term string) bool {
 			value = strings.ToLower(value)
-			if strings.ContainsAny(query, "./_- ") {
-				return strings.Contains(value, query)
+			if strings.ContainsAny(term, "./_- ") {
+				return strings.Contains(value, term)
 			}
 
 			tokens := strings.FieldsFunc(value, func(r rune) bool {
 				return (r < 'a' || r > 'z') && (r < '0' || r > '9')
 			})
 			for _, token := range tokens {
-				if strings.HasPrefix(token, query) {
+				if strings.HasPrefix(token, term) {
+					return true
+				}
+			}
+			return false
+		}
+		matchesQuery := func(entry listedGameTool) bool {
+			for _, term := range terms {
+				if matchesTerm(entry.Tool.Name, term) ||
+					matchesTerm(entry.CanonicalName, term) ||
+					matchesTerm(entry.LocalName, term) {
 					return true
 				}
 			}
@@ -2015,12 +2056,8 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 
 		filtered := make([]listedGameTool, 0, len(entries))
 		for _, entry := range entries {
-			if query != "" {
-				if !matchesQuery(entry.Tool.Name) &&
-					!matchesQuery(entry.CanonicalName) &&
-					!matchesQuery(entry.LocalName) {
-					continue
-				}
+			if len(terms) > 0 && !matchesQuery(entry) {
+				continue
 			}
 
 			if prefix != "" {
@@ -2114,7 +2151,53 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	}
 
 	buildToolNotFoundResult := func(game *config.GameConfig, requested, message string, entries []listedGameTool) *ToolResult {
+		// If no tools are mirrored for this game and no GABP client is live,
+		// report bridge_pending / bridge_not_connected instead of a misleading
+		// "tool not found — run games_tool_names" error. Inspect runtime state
+		// read-only so discovery never triggers stale-claim cleanup.
+		if game != nil && len(entries) == 0 && !s.hasLiveGABPClient(game.ID) {
+			status := "stopped"
+			if rs, err := process.LoadRuntimeState(game.ID, s.configDir); err == nil && rs != nil {
+				switch rs.Phase {
+				case process.PhaseStarting:
+					status = "starting"
+				case process.PhaseActive:
+					status = "running"
+				default:
+					if rs.Status != "" {
+						status = rs.Status
+					}
+				}
+			}
+			code := "bridge_not_connected"
+			msg := fmt.Sprintf("Bridge not connected for '%s' (status: %s). Connect with games_connect before inspecting or calling game tools.", game.ID, status)
+			nextAct := mcpNextAction("games_connect", map[string]interface{}{"gameId": game.ID}, "Connect to the game's GABP bridge.")
+			if status == "running" || status == "shared-running" || status == "starting" || status == "running-disconnected" {
+				code = "bridge_pending"
+				msg = fmt.Sprintf("Bridge for '%s' is not connected yet (status: %s). Call games_connect before inspecting or calling game tools.", game.ID, status)
+			} else if status == "stopped" {
+				nextAct = mcpNextAction("games_start", map[string]interface{}{"gameId": game.ID}, "Start the game and connect its GABP bridge.")
+			}
+			return &ToolResult{
+				Content: []Content{{Type: "text", Text: msg}},
+				StructuredContent: map[string]interface{}{
+					"code":           code,
+					"gameId":         game.ID,
+					"status":         status,
+					"requested":      requested,
+					"availableTotal": 0,
+					"candidates":     []map[string]interface{}{},
+					"nextActions":    []map[string]interface{}{nextAct},
+				},
+				IsError: true,
+			}
+		}
+
 		candidates := filterListedTools(entries, requested, "")
+		if len(candidates) == 0 && len(entries) > 0 && strings.TrimSpace(requested) != "" {
+			// Fuzzy token-overlap fallback so wrong-prefix lookups still suggest close matches.
+			candidates = fuzzyMatchListedTools(entries, requested, 5)
+		}
 		if len(candidates) > 10 {
 			candidates = candidates[:10]
 		}
@@ -2271,34 +2354,31 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_tool_names tool - Compact game tool discovery for AI clients
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.tool_names",
-		Description: "List compact game-specific tools: callable name, optional tags and brief summary. Single-game results identify gameId once at the top level; all-game results include it per tool. Use games_tool_detail for aliases and schemas.",
+		Description: "List connected game tool names (supports '|' multi-term query and brief summaries).",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to list tools for (optional, lists all configured games if not provided)",
+					"type": "string",
 				},
 				"query": map[string]interface{}{
 					"type":        "string",
-					"description": "Case-insensitive text filter applied to tool names (optional)",
+					"description": "Filter by term or 'a|b|c' OR terms.",
 				},
 				"prefix": map[string]interface{}{
-					"type":        "string",
-					"description": "Prefix filter applied to the full tool name and local name (optional)",
+					"type": "string",
 				},
 				"limit": map[string]interface{}{
 					"type":        "integer",
-					"description": "Maximum number of names to return (optional, defaults to 50)",
+					"description": "Default 50.",
 				},
 				"cursor": map[string]interface{}{
-					"type":        "string",
-					"description": "Offset cursor returned by a previous page (optional)",
+					"type": "string",
 				},
 				"brief": map[string]interface{}{
 					"type":        "boolean",
-					"description": "Include a one-line summary per tool in structured output only (optional, default false)",
+					"description": "Include short summaries.",
 				},
 			},
 		},
@@ -2374,16 +2454,15 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		var content strings.Builder
 		scope := "all games"
 		if game != nil {
-			scope = fmt.Sprintf("game '%s'", game.ID)
+			scope = game.ID
 		}
-		content.WriteString(fmt.Sprintf("Tool names for %s (%d shown of %d matching):\n", scope, len(page), total))
+		content.WriteString(fmt.Sprintf("%s (%d/%d):\n", scope, len(page), total))
 		for _, entry := range page {
 			content.WriteString(entry.Tool.Name)
 			content.WriteString("\n")
 		}
-		content.WriteString("\nUse games_tool_detail with one of these names to inspect parameters and output. Legacy alias: games.tool_detail.")
 		if nextCursor != "" {
-			content.WriteString(fmt.Sprintf("\nNext cursor: %s", nextCursor))
+			content.WriteString(fmt.Sprintf("nextCursor: %s", nextCursor))
 		}
 
 		structured := map[string]interface{}{
@@ -2412,27 +2491,30 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		}, nil
 	}, normalizationConfig)
 
-	// games_tool_detail tool - Detailed schema for one discovered tool
+	// games_tool_detail tool - Detailed schema for one or more discovered tools
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.tool_detail",
-		Description: "Show detailed metadata for one game-specific tool, including parameters and output schema.",
+		Description: "Inspect schema for one tool (`tool`) or a batch (`tools`).",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
 				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to inspect the tool in (optional if the tool name is fully qualified or uniquely discoverable)",
+					"type": "string",
 				},
 				"tool": map[string]interface{}{
 					"type":        "string",
-					"description": "Tool name as returned by games_tool_names or games_tools (required). Prefer the fully qualified mirrored name, e.g. 'example.core.ping'.",
+					"description": "Single tool name.",
+				},
+				"tools": map[string]interface{}{
+					"type":        "array",
+					"items":       map[string]interface{}{"type": "string"},
+					"description": "Batch of tool names (max 25).",
 				},
 			},
-			"required": []string{"tool"},
 		},
 	}, func(args map[string]interface{}) (*ToolResult, error) {
-		if res := strictArgs(args, "gameId", "tool"); res != nil {
+		if res := strictArgs(args, "gameId", "tool", "tools"); res != nil {
 			return res, nil
 		}
 		gamesConfig, _, cfgErr := s.currentGamesConfig()
@@ -2443,10 +2525,166 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		if invalidArg != nil {
 			return invalidArg, nil
 		}
+
+		// Batch mode when `tools` array is supplied.
+		if rawTools, hasBatch := args["tools"]; hasBatch && rawTools != nil {
+			var requestedList []string
+			switch typed := rawTools.(type) {
+			case []interface{}:
+				for _, item := range typed {
+					name, ok := item.(string)
+					if !ok || strings.TrimSpace(name) == "" {
+						return &ToolResult{
+							Content: []Content{{Type: "text", Text: "Argument 'tools' must be an array of non-empty strings"}},
+							IsError: true,
+						}, nil
+					}
+					requestedList = append(requestedList, strings.TrimSpace(name))
+				}
+			case []string:
+				for _, name := range typed {
+					if strings.TrimSpace(name) == "" {
+						return &ToolResult{
+							Content: []Content{{Type: "text", Text: "Argument 'tools' must be an array of non-empty strings"}},
+							IsError: true,
+						}, nil
+					}
+					requestedList = append(requestedList, strings.TrimSpace(name))
+				}
+			default:
+				return &ToolResult{
+					Content: []Content{{Type: "text", Text: "Argument 'tools' must be an array of strings"}},
+					IsError: true,
+				}, nil
+			}
+			if len(requestedList) == 0 {
+				return &ToolResult{
+					Content: []Content{{Type: "text", Text: "Argument 'tools' must not be empty"}},
+					IsError: true,
+				}, nil
+			}
+			if len(requestedList) > 25 {
+				return &ToolResult{
+					Content: []Content{{Type: "text", Text: "Argument 'tools' accepts at most 25 names per call"}},
+					IsError: true,
+				}, nil
+			}
+
+			entries, game, listErr := listToolsForDiscovery(gamesConfig, gameID, hasGameID, true)
+			if listErr != nil {
+				return listErr, nil
+			}
+			if game != nil && len(entries) == 0 && !s.hasLiveGABPClient(game.ID) {
+				return buildToolNotFoundResult(game, requestedList[0], "", entries), nil
+			}
+
+			foundItems := make([]map[string]interface{}, 0, len(requestedList))
+			missing := make([]string, 0)
+			ambiguous := make(map[string][]string)
+			var content strings.Builder
+			for _, reqName := range requestedList {
+				var entry listedGameTool
+				var found bool
+				if game != nil {
+					entry, found = findListedTool(entries, game.ID, reqName)
+				} else {
+					var matches []listedGameTool
+					for _, e := range entries {
+						if toolMatchesRequestedName(e.GameID, e.Tool, reqName) {
+							matches = append(matches, e)
+						}
+					}
+					if len(matches) == 1 {
+						entry = matches[0]
+						found = true
+					} else if len(matches) > 1 {
+						seenG := make(map[string]struct{}, len(matches))
+						gids := make([]string, 0, len(matches))
+						for _, m := range matches {
+							if _, dup := seenG[m.GameID]; !dup {
+								seenG[m.GameID] = struct{}{}
+								gids = append(gids, m.GameID)
+							}
+						}
+						sort.Strings(gids)
+						ambiguous[reqName] = gids
+						continue
+					}
+				}
+				if !found {
+					missing = append(missing, reqName)
+					continue
+				}
+				item := map[string]interface{}{
+					"gameId":      entry.GameID,
+					"name":        entry.Tool.Name,
+					"localName":   entry.LocalName,
+					"description": entry.Tool.Description,
+					"inputSchema": entry.Tool.InputSchema,
+				}
+				if len(entry.Tool.OutputSchema) > 0 {
+					item["outputSchema"] = entry.Tool.OutputSchema
+				}
+				if entry.CanonicalName != entry.Tool.Name {
+					item["originalName"] = entry.CanonicalName
+				}
+				if gabpName := toolMetaString(entry.Tool, toolMetaGABPName); gabpName != "" {
+					item["gabpName"] = gabpName
+				}
+				if tags := toolMetaStringSlice(entry.Tool, toolMetaTags); len(tags) > 0 {
+					item["tags"] = tags
+				}
+				foundItems = append(foundItems, item)
+				if content.Len() > 0 {
+					content.WriteString("\n\n")
+				}
+				content.WriteString(fmt.Sprintf("%s (%s): %s", entry.Tool.Name, entry.GameID, entry.Tool.Description))
+				writeToolParams(&content, entry.Tool)
+			}
+
+			structured := map[string]interface{}{
+				"count": len(foundItems),
+				"tools": foundItems,
+			}
+			if game != nil {
+				structured["gameId"] = game.ID
+			}
+			if len(missing) > 0 {
+				structured["missing"] = missing
+				if content.Len() > 0 {
+					content.WriteString("\n\n")
+				}
+				content.WriteString("Missing: " + strings.Join(missing, ", "))
+			}
+			if len(ambiguous) > 0 {
+				structured["ambiguous"] = ambiguous
+				if content.Len() > 0 {
+					content.WriteString("\n\n")
+				}
+				content.WriteString("Ambiguous (include gameId): ")
+				ambKeys := make([]string, 0, len(ambiguous))
+				for k := range ambiguous {
+					ambKeys = append(ambKeys, k)
+				}
+				sort.Strings(ambKeys)
+				for i, k := range ambKeys {
+					if i > 0 {
+						content.WriteString("; ")
+					}
+					content.WriteString(fmt.Sprintf("%s (%s)", k, strings.Join(ambiguous[k], ", ")))
+				}
+			}
+			return &ToolResult{
+				Content:           []Content{{Type: "text", Text: strings.TrimSpace(content.String())}},
+				StructuredContent: structured,
+				IsError:           len(foundItems) == 0,
+			}, nil
+		}
+
 		requestedTool, ok := args["tool"].(string)
 		if !ok || strings.TrimSpace(requestedTool) == "" {
 			return &ToolResult{
-				Content: []Content{{Type: "text", Text: "Missing required argument: tool"}},
+				Content: []Content{{Type: "text", Text: "Missing required argument: tool (or tools)"}},
 				IsError: true,
 			}, nil
 		}
@@ -2468,12 +2706,14 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		writeToolParams(&content, entry.Tool)
 
 		structured := map[string]interface{}{
-			"gameId":       entry.GameID,
-			"name":         entry.Tool.Name,
-			"localName":    entry.LocalName,
-			"description":  entry.Tool.Description,
-			"inputSchema":  entry.Tool.InputSchema,
-			"outputSchema": entry.Tool.OutputSchema,
+			"gameId":      entry.GameID,
+			"name":        entry.Tool.Name,
+			"localName":   entry.LocalName,
+			"description": entry.Tool.Description,
+			"inputSchema": entry.Tool.InputSchema,
+		}
+		if len(entry.Tool.OutputSchema) > 0 {
+			structured["outputSchema"] = entry.Tool.OutputSchema
 		}
 		if entry.CanonicalName != entry.Tool.Name {
 			structured["originalName"] = entry.CanonicalName
@@ -2494,31 +2734,16 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_tools tool - Detailed tool listing, kept for compatibility
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.tools",
-		Description: "List game-specific tools in detailed form for compatibility and human-readable inspection. Prefer games_tool_names for compact discovery and games_tool_detail for one tool.",
+		Description: "Legacy detailed tool listing (prefer games_tool_names + games_tool_detail).",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
-				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to list tools for (optional, lists all if not provided)",
-				},
-				"query": map[string]interface{}{
-					"type":        "string",
-					"description": "Case-insensitive text filter applied to tool names (optional)",
-				},
-				"prefix": map[string]interface{}{
-					"type":        "string",
-					"description": "Prefix filter applied to the full tool name and local name (optional)",
-				},
-				"limit": map[string]interface{}{
-					"type":        "integer",
-					"description": "Maximum number of tools to return (optional)",
-				},
-				"cursor": map[string]interface{}{
-					"type":        "string",
-					"description": "Offset cursor returned by a previous page (optional)",
-				},
+				"gameId": map[string]interface{}{"type": "string"},
+				"query":  map[string]interface{}{"type": "string"},
+				"prefix": map[string]interface{}{"type": "string"},
+				"limit":  map[string]interface{}{"type": "integer"},
+				"cursor": map[string]interface{}{"type": "string"},
 			},
 		},
 	}, func(args map[string]interface{}) (*ToolResult, error) {
@@ -2640,22 +2865,19 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_connect tool - Manually connect to a game's GABP server
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.connect",
-		Description: "Connect to a running game's GABP server to discover and sync tools. Use this after the game has fully loaded.",
+		Description: "Connect to a running game's GABP bridge and sync its tools.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
-				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to connect to (required)",
-				},
+				"gameId": map[string]interface{}{"type": "string"},
 				"forceTakeover": map[string]interface{}{
 					"type":        "boolean",
-					"description": "When true, override another live GABS session's ownership record and attempt to connect anyway. Defaults to false.",
+					"description": "Override another active GABS session lease.",
 				},
 				"timeout": map[string]interface{}{
 					"type":        "integer",
-					"description": "Request timeout in seconds (optional, default 15). Increase for slow game loads or slow tool discovery.",
+					"description": "Timeout in seconds (default 15).",
 				},
 			},
 			"required": []string{"gameId"},
@@ -2782,6 +3004,19 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		}
 
 		status := s.checkGameStatus(game.ID)
+		if status == "stale-runtime-cleaned" {
+			return &ToolResult{
+				Content: []Content{{Type: "text", Text: fmt.Sprintf("Game '%s' process already exited (stale runtime claim cleaned). Restart with games_start.", game.ID)}},
+				StructuredContent: map[string]interface{}{
+					"code":   "game_exited",
+					"gameId": game.ID,
+					"nextActions": []map[string]interface{}{
+						mcpNextAction("games_start", map[string]interface{}{"gameId": game.ID}, "Restart the game; the previous process exited."),
+					},
+				},
+				IsError: true,
+			}, nil
+		}
 
 		var endpoint bridgeEndpoint
 		if legacyEndpointCandidate != nil {
@@ -2837,6 +3072,22 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 			if errors.As(err, &staleConn) {
 				s.restoreRuntimeOwnerAfterFailedConnect(game.ID, runtimeStateBeforeClaim)
 				return staleBridgeCredentialResult(game.ID, staleConn.Error()), nil
+			}
+			var exitedConn *processExitedDuringConnectError
+			if errors.As(err, &exitedConn) {
+				s.restoreRuntimeOwnerAfterFailedConnect(game.ID, runtimeStateBeforeClaim)
+				return &ToolResult{
+					Content: []Content{{Type: "text", Text: exitedConn.Error() + ". Restart with games_start."}},
+					StructuredContent: map[string]interface{}{
+						"code":   "game_exited",
+						"gameId": game.ID,
+						"pid":    exitedConn.pid,
+						"nextActions": []map[string]interface{}{
+							mcpNextAction("games_start", map[string]interface{}{"gameId": game.ID}, "Restart the game; the previous process exited."),
+						},
+					},
+					IsError: true,
+				}, nil
 			}
 			var superseded *supersededConnectionError
 			if errors.As(err, &superseded) {
@@ -3013,18 +3264,15 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_get_attention - Inspect the current attention state for a connected game
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.get_attention",
-		Description: "Inspect the current attention item for a connected game. Use this when GABS blocks further game calls due to important async game information.",
+		Description: "Inspect the current blocking attention item for a connected game.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
-				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to inspect (optional if exactly one game is connected via GABP)",
-				},
+				"gameId": map[string]interface{}{"type": "string"},
 				"timeout": map[string]interface{}{
 					"type":        "integer",
-					"description": "Request timeout in seconds when refreshing the current attention state from the game (optional, default 10)",
+					"description": "Timeout in seconds (default 10).",
 				},
 			},
 		},
@@ -3101,22 +3349,16 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_ack_attention - Acknowledge the current blocking attention item for a connected game
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.ack_attention",
-		Description: "Acknowledge a current attention item for a connected game so blocked game calls can resume once the game has no remaining blocking attention.",
+		Description: "Acknowledge a blocking attention item so game calls can resume.",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
-				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to acknowledge attention for (optional if exactly one game is connected via GABP)",
-				},
-				"attentionId": map[string]interface{}{
-					"type":        "string",
-					"description": "Attention item identifier returned by games_get_attention or a blocked tool result",
-				},
+				"gameId":      map[string]interface{}{"type": "string"},
+				"attentionId": map[string]interface{}{"type": "string"},
 				"timeout": map[string]interface{}{
 					"type":        "integer",
-					"description": "Request timeout in seconds for the acknowledgement request (optional, default 10)",
+					"description": "Timeout in seconds (default 10).",
 				},
 			},
 			"required": []string{"attentionId"},
@@ -3169,15 +3411,13 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 			}, nil
 		}
 
-		result, err := client.AcknowledgeAttentionWithTimeout(attentionID, timeout)
+		result, err := s.acknowledgeAttention(game.ID, client, attentionID, timeout)
 		if err != nil {
 			return &ToolResult{
 				Content: []Content{{Type: "text", Text: fmt.Sprintf("Failed to acknowledge attention '%s' for game '%s': %v", attentionID, game.ID, err)}},
 				IsError: true,
 			}, nil
 		}
-
-		s.setGameAttentionCurrent(game.ID, result.CurrentAttention)
 
 		message := fmt.Sprintf("Attention '%s' was not acknowledged for game '%s'.", attentionID, game.ID)
 		if result.Acknowledged {
@@ -3203,32 +3443,31 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 	// games_call_tool - Proxy tool calls to a game's GABP server
 	s.RegisterToolWithConfig(Tool{
 		Name:        "games.call_tool",
-		Description: "Call a game-specific tool on a running game via its GABP connection. Prefer games_tool_names for discovery and games_tool_detail for schema inspection before calling.",
+		Description: "Call a connected game's GABP tool (discover with games_tool_names / games_tool_detail).",
 		InputSchema: map[string]interface{}{
 			"additionalProperties": false,
 			"type":                 "object",
 			"properties": map[string]interface{}{
-				"gameId": map[string]interface{}{
-					"type":        "string",
-					"description": "Game ID to call the tool on (optional if the tool name is fully qualified or uniquely discoverable)",
-				},
-				"tool": map[string]interface{}{
-					"type":        "string",
-					"description": "Tool name as returned by games_tool_names or games_tools (required). Prefer the full mirrored name, e.g. 'example.core.ping'.",
-				},
-				"arguments": map[string]interface{}{
-					"type":        "object",
-					"description": "Arguments to pass to the tool (optional, depends on tool)",
-				},
+				"gameId":    map[string]interface{}{"type": "string"},
+				"tool":      map[string]interface{}{"type": "string"},
+				"arguments": map[string]interface{}{"type": "object"},
 				"timeout": map[string]interface{}{
 					"type":        "integer",
-					"description": "Request timeout in seconds (optional, default 30). Increase for long-running tools such as composite load-ready flows or screen-wait operations.",
+					"description": "Timeout in seconds (default 30).",
+				},
+				"maxResultChars": map[string]interface{}{
+					"type":        "integer",
+					"description": "Optional max response chars (0 = unlimited, default 0; pass e.g. 8192 to cap large outputs).",
+				},
+				"ackAttentionId": map[string]interface{}{
+					"type":        "string",
+					"description": "Acknowledge this attention ID before running the tool.",
 				},
 			},
 			"required": []string{"tool"},
 		},
 	}, func(args map[string]interface{}) (*ToolResult, error) {
-		if res := strictArgs(args, "arguments", "gameId", "timeout", "tool"); res != nil {
+		if res := strictArgs(args, "ackAttentionId", "arguments", "gameId", "maxResultChars", "timeout", "tool"); res != nil {
 			return res, nil
 		}
 		gamesConfig, _, cfgErr := s.currentGamesConfig()
@@ -3238,6 +3477,21 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		gameIdArg, hasGameID, invalidArg := getOptionalStringArg(args, "gameId")
 		if invalidArg != nil {
 			return invalidArg, nil
+		}
+		ackAttentionID, hasAckAttention, invalidArg := getOptionalStringArg(args, "ackAttentionId")
+		if invalidArg != nil {
+			return invalidArg, nil
+		}
+		maxResultChars := defaultMaxCallToolResultChars
+		if rawMax, exists := args["maxResultChars"]; exists && rawMax != nil {
+			parsedMax, validMax := parseNonNegativeIntArg(rawMax)
+			if !validMax {
+				return &ToolResult{
+					Content: []Content{{Type: "text", Text: "Argument 'maxResultChars' must be a non-negative integer"}},
+					IsError: true,
+				}, nil
+			}
+			maxResultChars = parsedMax
 		}
 		toolName, ok := args["tool"].(string)
 		if !ok || toolName == "" {
@@ -3261,10 +3515,25 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 			return invalidProxyTimeout, nil
 		}
 
-		entry, resolveErr := resolveListedTool(gameIdArg, hasGameID, toolName, false)
+		var entry listedGameTool
+		var resolveErr *ToolResult
+		if fastTool, fastGameID, ok := s.lookupGameToolFast(gamesConfig, gameIdArg, hasGameID, toolName); ok {
+			entry = listedGameTool{
+				GameID:        fastGameID,
+				Tool:          fastTool,
+				CanonicalName: toolCanonicalName(fastTool),
+				LocalName:     toolLocalName(fastGameID, fastTool),
+			}
+		} else {
+			entry, resolveErr = resolveListedTool(gameIdArg, hasGameID, toolName, false)
+		}
 		if resolveErr != nil {
-			if directResult, handled := s.callDirectGABPTool(gamesConfig, gameIdArg, hasGameID, toolName, toolArgs, proxyTimeout); handled {
-				return directResult, nil
+			// Never bypass an explicit multi-game ambiguity error via direct fallback.
+			isAmbiguous := len(resolveErr.Content) > 0 && strings.Contains(resolveErr.Content[0].Text, "matched multiple games")
+			if !isAmbiguous {
+				if directResult, handled := s.callDirectGABPToolWithOptions(gamesConfig, gameIdArg, hasGameID, toolName, toolArgs, proxyTimeout, ackAttentionID, hasAckAttention, maxResultChars); handled {
+					return directResult, nil
+				}
 			}
 			return resolveErr, nil
 		}
@@ -3272,7 +3541,7 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		// Get the GABP client for this game — claim-bound only:
 		// a live client for an earlier launch must not service tools under
 		// the current claim's ownership.
-		client, _ := s.claimBoundClient(entry.GameID)
+		client, boundClaim := s.claimBoundClient(entry.GameID)
 
 		if client == nil {
 			disconnectNote := s.describeLastGABPDisconnect(entry.GameID)
@@ -3285,8 +3554,26 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 			return s.gabsCallToolFailure(entry.GameID, msg, process.CauseState), nil
 		}
 
-		if blocked := s.ensureRuntimeOwnershipForGameCall(entry.GameID, fmt.Sprintf("tool '%s'", toolName), proxyTimeout); blocked != nil {
+		if blocked := s.ensureRuntimeOwnershipForGameCallWithState(entry.GameID, fmt.Sprintf("tool '%s'", toolName), proxyTimeout, boundClaim); blocked != nil {
 			return blocked, nil
+		}
+
+		// Optional one-shot attention acknowledgement before running the tool.
+		if hasAckAttention {
+			if !client.SupportsAttention() {
+				return s.gabsCallToolFailure(entry.GameID, fmt.Sprintf("Game '%s' does not support attention acknowledgement.", entry.GameID), process.CauseCall), nil
+			}
+			ackTimeout := 10 * time.Second
+			if proxyTimeout < ackTimeout {
+				ackTimeout = proxyTimeout
+			}
+			ackRes, ackErr := s.acknowledgeAttention(entry.GameID, client, ackAttentionID, ackTimeout)
+			if ackErr != nil {
+				return s.gabsCallToolFailure(entry.GameID, fmt.Sprintf("Failed to acknowledge attention '%s': %v", ackAttentionID, ackErr), process.CauseState), nil
+			}
+			if !ackRes.Acknowledged {
+				return s.gabsCallToolFailure(entry.GameID, fmt.Sprintf("Attention '%s' was not acknowledged for game '%s'.", ackAttentionID, entry.GameID), process.CauseState), nil
+			}
 		}
 
 		// Resolve the requested name against the mirrored tools for this game.
@@ -3308,26 +3595,14 @@ func (s *Server) RegisterGameManagementTools(gamesConfig *config.GamesConfig, ba
 		}
 
 		if isError {
-			// A game-DEFINED error payload, forwarded verbatim and marked
-			// BridgePassthrough so GABS attribution never reads its keys as a
-			// GABS code.
-			return &ToolResult{
-				Content:           []Content{{Type: "text", Text: fmt.Sprintf("Tool error: %v", result)}},
-				StructuredContent: result,
-				IsError:           true,
-				BridgePassthrough: true,
-			}, nil
+			// A game-DEFINED error payload, forwarded verbatim (or truncated if
+			// maxResultChars > 0) and marked BridgePassthrough.
+			return gabpCallErrorPayloadWithLimit(result, maxResultChars), nil
 		}
 
-		// A successful game payload, forwarded verbatim (BridgePassthrough).
-		return gabpCallSuccessResult(result), nil
+		// A successful game payload, forwarded verbatim (or truncated if maxResultChars > 0).
+		return gabpCallSuccessResultWithLimit(result, maxResultChars), nil
 	}, normalizationConfig)
-}
-
-// RegisterBridgeTools registers the legacy bridge management tools (for compatibility)
-func (s *Server) RegisterBridgeTools(ctrl interface{}, client interface{}) {
-	// Legacy bridge tools - kept for compatibility but not used in new architecture
-	// In the new architecture, game management is done through games.* tools
 }
 
 // getGameFromController extracts game config from controller - helper for status checking
@@ -3881,16 +4156,31 @@ func (s *Server) registerGameToolAliasesLocked(gameID, gabpName, exposedName str
 		GABP:    gabpName,
 		Exposed: exposedName,
 	}
-	for _, name := range []string{
+	keys := []string{
 		exposedName,
 		gabpName,
 		localLegacyMCPToolName(gabpName),
 		legacyMCPToolName(gameID, gabpName),
 		qualifiedGABPToolName(gameID, gabpName),
-	} {
-		if strings.TrimSpace(name) != "" {
-			s.gameToolAliases[name] = alias
+	}
+	if uncollapsed := uncollapsedSafeMCPToolName(gameID, gabpName, 64); uncollapsed != safeMCPToolName(gameID, gabpName, 64) {
+		keys = append(keys, uncollapsed)
+	}
+	for _, name := range keys {
+		if strings.TrimSpace(name) == "" {
+			continue
 		}
+		// Never let a secondary alias overwrite another tool's exact exposed name
+		// (both mirrored in s.tools and pre-mirroring cached in s.gameToolAliases).
+		if name != exposedName {
+			if _, ownedByTool := s.tools[name]; ownedByTool {
+				continue
+			}
+			if existing, exists := s.gameToolAliases[name]; exists && existing.Exposed == name {
+				continue
+			}
+		}
+		s.gameToolAliases[name] = alias
 	}
 }
 
@@ -3900,6 +4190,65 @@ func (s *Server) deleteGameToolAliasesLocked(gameID string) {
 			delete(s.gameToolAliases, name)
 		}
 	}
+}
+
+func (s *Server) lookupGameToolFast(cfg *config.GamesConfig, gameIDArg string, hasGameID bool, requested string) (Tool, string, bool) {
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return Tool{}, "", false
+	}
+
+	resolvedGameID := ""
+	if hasGameID {
+		game, exists := s.resolveGameId(cfg, gameIDArg)
+		if !exists {
+			return Tool{}, "", false
+		}
+		resolvedGameID = game.ID
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	checkAlias := func(key string) (Tool, string, bool) {
+		alias, ok := s.gameToolAliases[key]
+		if !ok {
+			return Tool{}, "", false
+		}
+		if hasGameID && alias.GameID != resolvedGameID {
+			return Tool{}, "", false
+		}
+		// Without gameId and with multiple games registered, only fast-path
+		// game-scoped names so ambiguous bare local names fall through to
+		// resolveListedTool's ambiguity check.
+		if !hasGameID && len(s.gameTools) > 1 {
+			isGameScoped := key == alias.Exposed ||
+				key == qualifiedGABPToolName(alias.GameID, alias.GABP) ||
+				key == legacyMCPToolName(alias.GameID, alias.GABP) ||
+				key == uncollapsedSafeMCPToolName(alias.GameID, alias.GABP, 64)
+			if !isGameScoped {
+				return Tool{}, "", false
+			}
+		}
+		if handler, exists := s.tools[alias.Exposed]; exists {
+			return handler.Tool, alias.GameID, true
+		}
+		return Tool{}, "", false
+	}
+
+	if tool, gid, ok := checkAlias(requested); ok {
+		return tool, gid, true
+	}
+	if hasGameID {
+		canonical := canonicalGABPToolName(requested)
+		if tool, gid, ok := checkAlias(qualifiedGABPToolName(resolvedGameID, canonical)); ok {
+			return tool, gid, true
+		}
+		if tool, gid, ok := checkAlias(legacyMCPToolName(resolvedGameID, canonical)); ok {
+			return tool, gid, true
+		}
+	}
+	return Tool{}, "", false
 }
 
 func (s *Server) resolveKnownGABPToolAlias(gameID, requested string) (string, bool) {
@@ -3974,6 +4323,10 @@ func (s *Server) refreshGABPToolAliases(client *gabp.Client, gameID string, time
 }
 
 func (s *Server) callDirectGABPTool(gamesConfig *config.GamesConfig, gameIDArg string, hasGameID bool, requested string, args map[string]interface{}, timeout time.Duration) (*ToolResult, bool) {
+	return s.callDirectGABPToolWithOptions(gamesConfig, gameIDArg, hasGameID, requested, args, timeout, "", false, 0)
+}
+
+func (s *Server) callDirectGABPToolWithOptions(gamesConfig *config.GamesConfig, gameIDArg string, hasGameID bool, requested string, args map[string]interface{}, timeout time.Duration, ackAttentionID string, hasAckAttention bool, maxResultChars int) (*ToolResult, bool) {
 	gameID, result, handled := s.resolveDirectGABPToolGame(gamesConfig, gameIDArg, hasGameID, requested)
 	if handled {
 		return result, true
@@ -4022,6 +4375,23 @@ func (s *Server) callDirectGABPTool(gamesConfig *config.GamesConfig, gameIDArg s
 		return nil, false
 	}
 
+	if hasAckAttention {
+		if !client.SupportsAttention() {
+			return s.gabsCallToolFailure(gameID, fmt.Sprintf("Game '%s' does not support attention acknowledgement.", gameID), process.CauseCall), true
+		}
+		ackTimeout := 10 * time.Second
+		if timeout < ackTimeout {
+			ackTimeout = timeout
+		}
+		ackRes, ackErr := s.acknowledgeAttention(gameID, client, ackAttentionID, ackTimeout)
+		if ackErr != nil {
+			return s.gabsCallToolFailure(gameID, fmt.Sprintf("Failed to acknowledge attention '%s': %v", ackAttentionID, ackErr), process.CauseState), true
+		}
+		if !ackRes.Acknowledged {
+			return s.gabsCallToolFailure(gameID, fmt.Sprintf("Attention '%s' was not acknowledged for game '%s'.", ackAttentionID, gameID), process.CauseState), true
+		}
+	}
+
 	attentionToolNames := append([]string{requested}, candidates...)
 	if !s.shouldBypassAttentionGateForRequest(gameID, attentionToolNames...) {
 		if blocked := s.enforceAttentionGate(gameID, requested, client); blocked != nil {
@@ -4045,18 +4415,10 @@ func (s *Server) callDirectGABPTool(gamesConfig *config.GamesConfig, gameIDArg s
 		}
 
 		if isError {
-			// A game-DEFINED error payload, forwarded verbatim and marked
-			// BridgePassthrough so GABS attribution never reads its keys as a
-			// GABS code.
-			return &ToolResult{
-				Content:           []Content{{Type: "text", Text: fmt.Sprintf("Tool error: %v", callResult)}},
-				StructuredContent: callResult,
-				IsError:           true,
-				BridgePassthrough: true,
-			}, true
+			return gabpCallErrorPayloadWithLimit(callResult, maxResultChars), true
 		}
 
-		return gabpCallSuccessResult(callResult), true
+		return gabpCallSuccessResultWithLimit(callResult, maxResultChars), true
 	}
 
 	if firstErr == nil {
@@ -4130,21 +4492,83 @@ func (s *Server) gabpCallErrorResult(gameID string, err error) *ToolResult {
 // the games_call_tool result, marked BridgePassthrough so GABS attribution
 // never rewrites it — its keys are game-defined.
 func gabpCallSuccessResult(result map[string]interface{}) *ToolResult {
-	content := []Content{}
+	return gabpCallSuccessResultWithLimit(result, 0)
+}
+
+func gabpCallSuccessResultWithLimit(result map[string]interface{}, maxChars int) *ToolResult {
+	var rawText string
+	hasTextField := false
 	if resultText, ok := result["text"].(string); ok {
-		content = append(content, Content{Type: "text", Text: resultText})
+		rawText = resultText
+		hasTextField = true
 	} else {
 		if jsonData, err := json.Marshal(result); err != nil {
-			content = append(content, Content{Type: "text", Text: fmt.Sprintf("%v", result)})
+			rawText = fmt.Sprintf("%v", result)
 		} else {
-			content = append(content, Content{Type: "text", Text: string(jsonData)})
+			rawText = string(jsonData)
+		}
+	}
+
+	if maxChars > 0 {
+		// Measure full serialized JSON when the result carries structured fields
+		// beyond "text", so a short text summary cannot let huge structured data
+		// bypass maxResultChars.
+		measured := rawText
+		if hasTextField && len(result) > 1 {
+			if jsonData, err := json.Marshal(result); err == nil && len(jsonData) > len(measured) {
+				measured = string(jsonData)
+			}
+		}
+		if len(measured) > maxChars {
+			runes := []rune(measured)
+			if len(runes) > maxChars {
+				preview := string(runes[:maxChars])
+				truncated := map[string]interface{}{
+					"truncated":  true,
+					"totalChars": len(runes),
+					"shownChars": maxChars,
+					"hint":       "Result truncated; narrow the tool's filters/pagination or pass a larger maxResultChars.",
+				}
+				return &ToolResult{
+					Content:           []Content{{Type: "text", Text: fmt.Sprintf("%s\n...[truncated %d/%d chars]", preview, maxChars, len(runes))}},
+					StructuredContent: truncated,
+					IsError:           false,
+					BridgePassthrough: true,
+				}
+			}
 		}
 	}
 
 	return &ToolResult{
-		Content:           content,
+		Content:           []Content{{Type: "text", Text: rawText}},
 		StructuredContent: result,
 		IsError:           false,
+		BridgePassthrough: true,
+	}
+}
+
+func gabpCallErrorPayloadWithLimit(result map[string]interface{}, maxChars int) *ToolResult {
+	rawText := fmt.Sprintf("Tool error: %v", result)
+	if maxChars > 0 && len(rawText) > maxChars {
+		runes := []rune(rawText)
+		if len(runes) > maxChars {
+			preview := string(runes[:maxChars])
+			return &ToolResult{
+				Content: []Content{{Type: "text", Text: fmt.Sprintf("%s\n...[truncated %d/%d chars]", preview, maxChars, len(runes))}},
+				StructuredContent: map[string]interface{}{
+					"truncated":  true,
+					"totalChars": len(runes),
+					"shownChars": maxChars,
+				},
+				IsError:           true,
+				BridgePassthrough: true,
+			}
+		}
+	}
+	return &ToolResult{
+		Content:           []Content{{Type: "text", Text: rawText}},
+		StructuredContent: result,
+		IsError:           true,
 		BridgePassthrough: true,
 	}
 }
@@ -4163,20 +4587,21 @@ func toolBriefDescription(description string) string {
 		return ""
 	}
 
-	if newline := strings.IndexByte(description, '\n'); newline >= 0 {
-		description = strings.TrimSpace(description[:newline])
+	if idx := strings.IndexAny(description, "\r\n"); idx >= 0 {
+		description = strings.TrimSpace(description[:idx])
 	}
 
 	if sentenceEnd := strings.Index(description, ". "); sentenceEnd >= 0 {
 		description = strings.TrimSpace(description[:sentenceEnd+1])
 	}
 
-	const maxLen = 140
-	if len(description) <= maxLen {
+	const maxRunes = 60
+	runes := []rune(description)
+	if len(runes) <= maxRunes {
 		return description
 	}
 
-	return strings.TrimSpace(description[:maxLen-3]) + "..."
+	return strings.TrimSpace(string(runes[:maxRunes-3])) + "..."
 }
 
 func getRequiredSchemaFields(schema map[string]interface{}) map[string]struct{} {
@@ -4753,6 +5178,7 @@ func (s *Server) startRefusalResult(game config.GameConfig, e *lifecycle.StartRe
 }
 
 func (s *Server) cleanupRuntimeStateInternal(gameId string) {
+	delete(s.claimCache, gameId)
 	// Never remove a claim that still carries pending history credits: those
 	// are reconciled under the transition lock by the status funnel
 	// (RemoveRuntimeStateIfCurrent) and the process deleters, which must not
@@ -4767,43 +5193,6 @@ func (s *Server) cleanupRuntimeStateInternal(gameId string) {
 	if err := process.RemoveRuntimeState(gameId, s.configDir); err != nil {
 		s.log.Warnw("failed to cleanup runtime state", "gameId", gameId, "error", err)
 	}
-}
-
-func (s *Server) adoptProcessBridgeEndpoint(game config.GameConfig, runtimeState *process.RuntimeState, current bridgeEndpoint) (bridgeEndpoint, bool) {
-	processEnv := s.inspectGameBridgeEnvironment(game, runtimeState)
-	return s.adoptProcessBridgeEndpointFromDiagnostic(game, processEnv, current)
-}
-
-func (s *Server) adoptProcessBridgeEndpointFromDiagnostic(game config.GameConfig, processEnv processEnvDiagnostic, current bridgeEndpoint) (bridgeEndpoint, bool) {
-	if !processEnv.Present || processEnv.Port <= 0 || strings.TrimSpace(processEnv.Token) == "" {
-		return current, false
-	}
-	if processEnv.GameID != "" && processEnv.GameID != game.ID {
-		s.log.Warnw("ignoring bridge environment for different game",
-			"gameId", game.ID,
-			"processGameId", processEnv.GameID,
-			"pid", processEnv.PID)
-		return current, false
-	}
-
-	if processEnv.Port == current.Port && processEnv.Token == current.Token {
-		current.Source = "process-environment"
-		current.PID = processEnv.PID
-		return current, false
-	}
-
-	s.log.Infow("adopted bridge endpoint from running process environment",
-		"gameId", game.ID,
-		"pid", processEnv.PID,
-		"previousPort", current.Port,
-		"port", processEnv.Port)
-
-	return bridgeEndpoint{
-		Port:   processEnv.Port,
-		Token:  processEnv.Token,
-		Source: "process-environment",
-		PID:    processEnv.PID,
-	}, true
 }
 
 // errStaleConnectCredential marks a connect refusal where the observed
@@ -5106,6 +5495,7 @@ func (s *Server) checkGameStatusObserved(gameID string) (string, *process.Livene
 func (s *Server) cleanupStoppedGameLocked(gameID string) (bridgeAttachmentRef, bool) {
 	// Remove from games map - no need for complex cleanup in stateless approach
 	delete(s.games, gameID)
+	delete(s.claimCache, gameID)
 
 	// Note: The mutex is already held when this is called from checkGameStatus
 	// So we call internal cleanup methods that don't acquire locks
@@ -5249,7 +5639,7 @@ func (s *Server) startGame(game config.GameConfig, backoffMin, backoffMax time.D
 		}
 	}
 
-	synchronousGABPTimeout := boundedStartupGABPWait(totalGABPTimeout)
+	synchronousGABPTimeout := boundedStartupGABPWaitForRequest(totalGABPTimeout, startupGABPTimeout > 0)
 	connector := NewAsyncServerGABPConnector(s, backoffMin, backoffMax)
 	connectResult := s.attemptStartupGABPConnection(controller, connector, game.ID, endpoint, synchronousGABPTimeout)
 	result.GABPConnected = connectResult.Connected
@@ -5325,64 +5715,6 @@ func (s *Server) startGame(game config.GameConfig, backoffMin, backoffMax time.D
 	return result, nil
 }
 
-// establishGABPConnection attempts to connect to the game's GABP server with retry logic.
-// This runs in the background and implements the game-development workflow:
-//  1. Game starts with bridge config (already done in startGame)
-//  2. GABP client connects to the game's GABP server (implemented here)
-//  3. Mirror system syncs tools into the stable games_tool_names discovery path
-//  4. AI agents discover capabilities via games_tool_names, then inspect a few
-//     candidates with games_tool_detail before calling games_call_tool
-func (s *Server) establishGABPConnection(gameID string, port int, token string, backoffMin, backoffMax time.Duration) {
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
-	s.log.Debugw("attempting GABP connection for game", "gameId", gameID, "addr", addr)
-
-	// Create GABP client
-	client := gabp.NewClient(s.log)
-
-	// Store client reference for cleanup
-	s.mu.Lock()
-	s.gabpClients[gameID] = client
-	s.mu.Unlock()
-
-	// Attempt connection with retry logic (handles game bridge startup delays)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
-	defer cancel()
-	err := client.Connect(ctx, addr, token, backoffMin, backoffMax)
-	if err != nil {
-		s.log.Warnw("failed to establish GABP connection - game may not support GABP",
-			"gameId", gameID, "addr", addr, "error", err)
-
-		// Clean up client reference on failure
-		s.mu.Lock()
-		delete(s.gabpClients, gameID)
-		s.mu.Unlock()
-		return
-	}
-
-	s.log.Infow("GABP connection established successfully", "gameId", gameID, "addr", addr)
-
-	// Sync tools from GABP to MCP (inline mirroring logic)
-	if err := s.syncGABPTools(client, gameID); err != nil {
-		s.log.Warnw("failed to sync GABP tools", "gameId", gameID, "error", err)
-	} else {
-		s.log.Infow("GABP tools synchronized successfully", "gameId", gameID)
-	}
-
-	// Expose GABP resources as MCP resources (inline mirroring logic)
-	if err := s.exposeGABPResources(client, gameID); err != nil {
-		s.log.Warnw("failed to expose GABP resources", "gameId", gameID, "error", err)
-	} else {
-		s.log.Infow("GABP resources exposed successfully", "gameId", gameID)
-	}
-
-	s.log.Infow("GABP mirroring setup complete for game", "gameId", gameID)
-}
-
-// syncGABPTools mirrors GABP tools to MCP tools with game-specific naming
-func (s *Server) syncGABPTools(client *gabp.Client, gameID string) error {
-	return s.syncGABPToolsWithTimeout(client, gameID, 30*time.Second)
-}
-
 func (s *Server) syncGABPToolsWithTimeout(client *gabp.Client, gameID string, timeout time.Duration) error {
 	// Get tools from GABP client
 	gabpTools, err := client.ListToolsWithTimeout(timeout)
@@ -5414,7 +5746,7 @@ func (s *Server) syncGABPToolsWithTimeout(client *gabp.Client, gameID string, ti
 
 		mcpTool := Tool{
 			Name:         exposedToolName,
-			Description:  fmt.Sprintf("%s (Game: %s)", tool.Description, gameID),
+			Description:  strings.TrimSpace(tool.Description),
 			InputSchema:  tool.InputSchema,
 			OutputSchema: tool.OutputSchema,
 			Meta:         meta,
@@ -5427,20 +5759,20 @@ func (s *Server) syncGABPToolsWithTimeout(client *gabp.Client, gameID string, ti
 					return invalidTimeout, nil
 				}
 
-				if blocked := s.ensureRuntimeOwnershipForGameCall(gameID, fmt.Sprintf("tool '%s'", exposedName), proxyTimeout); blocked != nil {
-					return blocked, nil
-				}
-
 				// Resolve the CURRENT claim-bound client at invocation
 				// time: handlers must never retain the discovery-time
 				// client — a reconnect replaces the connection while the
 				// mirrored tools remain installed.
-				liveClient, _ := s.claimBoundClient(gameID)
+				liveClient, boundClaim := s.claimBoundClient(gameID)
 				if liveClient == nil {
 					return &ToolResult{
 						Content: []Content{{Type: "text", Text: fmt.Sprintf("Game '%s' is not connected via GABP. Use games_status to verify whether it is still running, then use games_connect or games_start as appropriate.", gameID)}},
 						IsError: true,
 					}, nil
+				}
+
+				if blocked := s.ensureRuntimeOwnershipForGameCallWithState(gameID, fmt.Sprintf("tool '%s'", exposedName), proxyTimeout, boundClaim); blocked != nil {
+					return blocked, nil
 				}
 
 				if !shouldBypassAttentionGateForTool(mcpTool, exposedName, toolName) {
@@ -5466,25 +5798,7 @@ func (s *Server) syncGABPToolsWithTimeout(client *gabp.Client, gameID string, ti
 					}, nil
 				}
 
-				// Convert result to MCP format
-				content := []Content{}
-				if resultText, ok := result["text"].(string); ok {
-					content = append(content, Content{Type: "text", Text: resultText})
-				} else {
-					// Serialize non-text tool results as JSON instead of using %v
-					if jsonData, err := json.Marshal(result); err != nil {
-						// Fallback to string representation if JSON marshaling fails
-						content = append(content, Content{Type: "text", Text: fmt.Sprintf("Tool result (JSON marshal failed): %v", result)})
-					} else {
-						content = append(content, Content{Type: "text", Text: string(jsonData)})
-					}
-				}
-
-				return &ToolResult{
-					Content:           content,
-					StructuredContent: result,
-					IsError:           false,
-				}, nil
+				return gabpCallSuccessResult(result), nil
 			}
 		}(gabpToolName, exposedToolName)
 
@@ -5883,24 +6197,6 @@ func (s *Server) cleanupGABPConnectionInternal(gameId string) (bridgeAttachmentR
 	s.clearGameAttentionStateLocked(gameId)
 	delete(s.gabpDisconnects, gameId)
 	return ref, ok
-}
-
-// cleanupBridgeConfigInternal removes bridge config without acquiring mutex
-func (s *Server) cleanupBridgeConfigInternal(gameId string) {
-	cp, err := config.NewConfigPaths(s.configDir)
-	if err != nil {
-		s.log.Warnw("failed to create config paths for cleanup", "gameId", gameId, "error", err)
-		return
-	}
-
-	bridgePath := cp.GetBridgeConfigPath(gameId)
-
-	if err := os.Remove(bridgePath); err != nil {
-		// Don't log as error since file might not exist
-		s.log.Debugw("bridge config cleanup", "gameId", gameId, "path", bridgePath, "result", err.Error())
-	} else {
-		s.log.Debugw("cleaned up bridge config", "gameId", gameId, "path", bridgePath)
-	}
 }
 
 func (s *Server) Serve(r io.Reader, w io.Writer) error {

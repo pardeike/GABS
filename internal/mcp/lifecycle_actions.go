@@ -43,6 +43,103 @@ var errAttachmentSkipped = errors.New("attachment record skipped")
 // or count as evidence.
 var errAttachmentSuperseded = errors.New("attachment publication superseded")
 
+type cachedRuntimeClaim struct {
+	path     string
+	info     os.FileInfo
+	cachedAt time.Time
+	claim    *process.RuntimeState
+}
+
+const runtimeClaimCacheMaxAge = 1 * time.Second
+
+func cloneCachedClaim(src *process.RuntimeState) *process.RuntimeState {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if src.Endpoint != nil {
+		ep := *src.Endpoint
+		cp.Endpoint = &ep
+	}
+	if src.Attachment != nil {
+		att := *src.Attachment
+		cp.Attachment = &att
+	}
+	return &cp
+}
+
+// invalidateRuntimeClaimCache clears the cached runtime.json snapshot for gameID.
+func (s *Server) invalidateRuntimeClaimCache(gameID string) {
+	s.mu.Lock()
+	delete(s.claimCache, gameID)
+	s.mu.Unlock()
+}
+
+// loadRuntimeStateCached returns the current RuntimeState using an os.Lstat +
+// os.SameFile validated cache to avoid repeated symlink-walk + open + read +
+// JSON unmarshal on hot tool calls. Uses Lstat (never follows symlinks) and
+// brackets LoadRuntimeState between two Lstats so a concurrent atomic rename
+// can never pair an old claim with a new file's metadata.
+func (s *Server) loadRuntimeStateCached(gameID string) (*process.RuntimeState, error) {
+	s.mu.RLock()
+	entry, ok := s.claimCache[gameID]
+	s.mu.RUnlock()
+
+	if ok && entry.claim != nil && entry.path != "" && entry.info != nil && time.Since(entry.cachedAt) < runtimeClaimCacheMaxAge {
+		if info, err := os.Lstat(entry.path); err == nil &&
+			info.Mode().IsRegular() &&
+			os.SameFile(entry.info, info) &&
+			info.ModTime().Equal(entry.info.ModTime()) &&
+			info.Size() == entry.info.Size() {
+			return cloneCachedClaim(entry.claim), nil
+		}
+	}
+
+	var path string
+	var before os.FileInfo
+	if cp, perr := config.NewConfigPaths(s.configDir); perr == nil {
+		path = cp.GetRuntimeStatePath(gameID)
+		if info, serr := os.Lstat(path); serr == nil && info.Mode().IsRegular() {
+			// On Windows, Go's os.SameFile populates file identity lazily on
+			// first call. Eagerly materialize before's file index BEFORE
+			// LoadRuntimeState so a concurrent rename cannot alias both stats
+			// to the replacement file.
+			if os.SameFile(info, info) {
+				before = info
+			}
+		}
+	}
+
+	claim, err := process.LoadRuntimeState(gameID, s.configDir)
+	if err != nil || claim == nil {
+		s.invalidateRuntimeClaimCache(gameID)
+		return claim, err
+	}
+
+	if before != nil {
+		if after, serr := os.Lstat(path); serr == nil &&
+			after.Mode().IsRegular() &&
+			os.SameFile(before, after) &&
+			after.ModTime().Equal(before.ModTime()) &&
+			after.Size() == before.Size() {
+			stored := cloneCachedClaim(claim)
+			s.mu.Lock()
+			if s.claimCache == nil {
+				s.claimCache = make(map[string]cachedRuntimeClaim)
+			}
+			s.claimCache[gameID] = cachedRuntimeClaim{
+				path:     path,
+				info:     after,
+				cachedAt: time.Now(),
+				claim:    stored,
+			}
+			s.mu.Unlock()
+		}
+	}
+
+	return claim, nil
+}
+
 // claimBoundClient returns the game's live GABP client only when it is
 // credential-bound to the CURRENT claim: a live socket plus this server's
 // in-process attachment ref carrying the freshly loaded claim's launch
@@ -56,7 +153,7 @@ func (s *Server) claimBoundClient(gameID string) (*gabp.Client, *process.Runtime
 	if !hasRef || ref.client == nil || !ref.client.IsConnected() {
 		return nil, nil
 	}
-	claim, err := process.LoadRuntimeState(gameID, s.configDir)
+	claim, err := s.loadRuntimeStateCached(gameID)
 	if err != nil || claim == nil || claim.SchemaVersion != process.RuntimeSchemaVersion {
 		return nil, nil
 	}
@@ -219,6 +316,7 @@ func (s *Server) recordBridgeAttachment(gameID string, client *gabp.Client, endp
 		s.bridgeAttachments = make(map[string]bridgeAttachmentRef)
 	}
 	s.bridgeAttachments[gameID] = ref
+	delete(s.claimCache, gameID)
 	s.mu.Unlock()
 
 	// A disconnect that fired before the record existed had nothing to

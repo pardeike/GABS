@@ -326,9 +326,6 @@ func TestGamesToolsCommand(t *testing.T) {
 		if !strings.Contains(responseStr, "factory.inventory.get") {
 			t.Error("Expected compact tool list to include factory.inventory.get")
 		}
-		if !strings.Contains(responseStr, "games.tool_detail") {
-			t.Error("Expected guidance to use games.tool_detail")
-		}
 		if strings.Contains(responseStr, "Parameters") {
 			t.Error("games.tool_names should not include full parameter details")
 		}

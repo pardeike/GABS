@@ -88,6 +88,19 @@ func (e *supersededConnectionError) Error() string {
 	return fmt.Sprintf("the launch of '%s' was superseded while the bridge connected; the connection was closed — re-check games_status", e.gameID)
 }
 
+// processExitedDuringConnectError signals that the tracked workload process
+// exited while games_connect was retrying TCP dial, so we fail fast instead of
+// burning the entire connect timeout against a dead process.
+type processExitedDuringConnectError struct {
+	gameID string
+	pid    int
+	detail string
+}
+
+func (e *processExitedDuringConnectError) Error() string {
+	return fmt.Sprintf("game '%s' process (pid %d) exited before its GABP bridge became ready (%s)", e.gameID, e.pid, e.detail)
+}
+
 // AttemptConnection implements the GABPConnector interface. Connections are
 // credential-bound: only the current claim's per-launch endpoint (or the
 // legacy migration candidate on the first touch) may authenticate, and a
@@ -104,11 +117,31 @@ func (c *ServerGABPConnector) AttemptConnection(ctx context.Context, gameID stri
 	}
 
 	// Pre-connect credential check: never even dial with a credential that
-	// contradicts the current claim's endpoint.
+	// contradicts the current claim's endpoint. Also capture workload PID for
+	// fast-fail liveness monitoring during dial backoff.
+	var workloadPID int
+	var workloadStartTime int64
 	if claim, err := process.LoadRuntimeState(gameID, c.server.configDir); err == nil && claim != nil &&
-		claim.SchemaVersion >= process.RuntimeSchemaVersion && claim.Endpoint != nil &&
-		(claim.Endpoint.Port != port || claim.Endpoint.Token != token) {
-		return &staleBridgeCredentialError{gameID: gameID}
+		claim.SchemaVersion >= process.RuntimeSchemaVersion {
+		if claim.Endpoint != nil && (claim.Endpoint.Port != port || claim.Endpoint.Token != token) {
+			return &staleBridgeCredentialError{gameID: gameID}
+		}
+		// Only monitor workload PID for dead-process fast-fail when no
+		// higher-precedence liveness signal (status hook or stopProcessName)
+		// is configured, so wrapper launchers that spawn and exit aren't
+		// falsely aborted.
+		hasFallbackLiveness := claim.StopProcessName != "" || (claim.Lifecycle != nil && claim.Lifecycle.Status != nil)
+		if claim.PIDRole == process.PIDRoleWorkload && claim.GamePID > 0 && !hasFallbackLiveness {
+			workloadPID = claim.GamePID
+			workloadStartTime = claim.PIDStartTime
+		}
+	}
+
+	// Fast-fail before dialing if the tracked workload process is already gone.
+	if workloadPID > 0 {
+		if verdict, detail := process.VerifyPIDFingerprint(workloadPID, workloadStartTime); verdict == process.StatusStopped {
+			return &processExitedDuringConnectError{gameID: gameID, pid: workloadPID, detail: detail}
+		}
 	}
 
 	// Create GABP client
@@ -132,7 +165,38 @@ func (c *ServerGABPConnector) AttemptConnection(ctx context.Context, gameID stri
 	delete(c.server.gabpDisconnects, gameID)
 	c.server.mu.Unlock()
 
-	err := client.Connect(ctx, addr, token, c.backoffMin, c.backoffMax)
+	dialCtx, dialCancel := context.WithCancel(ctx)
+	var exitedErr error
+	var exitedCh chan struct{}
+	if workloadPID > 0 {
+		exitedCh = make(chan struct{})
+		go func() {
+			defer close(exitedCh)
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-dialCtx.Done():
+					return
+				case <-ticker.C:
+					if verdict, detail := process.VerifyPIDFingerprint(workloadPID, workloadStartTime); verdict == process.StatusStopped {
+						exitedErr = &processExitedDuringConnectError{gameID: gameID, pid: workloadPID, detail: detail}
+						dialCancel()
+						return
+					}
+				}
+			}
+		}()
+	}
+
+	err := client.Connect(dialCtx, addr, token, c.backoffMin, c.backoffMax)
+	dialCancel()
+	if exitedCh != nil {
+		<-exitedCh
+	}
+	if err != nil && exitedErr != nil {
+		err = exitedErr
+	}
 	if err != nil {
 		c.log.Debugw("GABP connection failed", "gameId", gameID, "addr", addr, "error", err)
 

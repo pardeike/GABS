@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pardeike/gabs/internal/config"
@@ -12,6 +14,8 @@ import (
 )
 
 const attentionRefreshTimeout = 2 * time.Second
+
+var errAttentionDrainTimeout = errors.New("timed out draining pending GABP attention events")
 
 var attentionGateBypassTags = map[string]struct{}{
 	"attention-bypass": {},
@@ -45,9 +49,12 @@ var attentionGateBypassNameTokens = map[string]struct{}{
 }
 
 type gameAttentionState struct {
-	Supported     bool
-	Current       *gabp.AttentionItem
-	LastUpdatedAt time.Time
+	Supported         bool
+	EventsSubscribed  bool
+	EventEpoch        uint64
+	EventDecodeFailed bool
+	Current           *gabp.AttentionItem
+	LastUpdatedAt     time.Time
 }
 
 func cloneAttentionItem(item *gabp.AttentionItem) *gabp.AttentionItem {
@@ -56,18 +63,6 @@ func cloneAttentionItem(item *gabp.AttentionItem) *gabp.AttentionItem {
 	}
 
 	return item.Clone()
-}
-
-func cloneGameAttentionState(state *gameAttentionState) *gameAttentionState {
-	if state == nil {
-		return nil
-	}
-
-	return &gameAttentionState{
-		Supported:     state.Supported,
-		Current:       cloneAttentionItem(state.Current),
-		LastUpdatedAt: state.LastUpdatedAt,
-	}
 }
 
 func (s *Server) setGameAttentionSupport(gameID string, supported bool) {
@@ -85,6 +80,7 @@ func (s *Server) setGameAttentionSupportLocked(gameID string, supported bool) {
 	state.Supported = supported
 	if !supported {
 		state.Current = nil
+		state.EventsSubscribed = false
 	}
 	state.LastUpdatedAt = time.Now().UTC()
 }
@@ -107,6 +103,72 @@ func (s *Server) setGameAttentionCurrentLocked(gameID string, attention *gabp.At
 	state.LastUpdatedAt = time.Now().UTC()
 }
 
+func (s *Server) attentionEventEpoch(gameID string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if state := s.gabpAttention[gameID]; state != nil {
+		return state.EventEpoch
+	}
+	return 0
+}
+
+func (s *Server) attentionRPCLock(gameID string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.attentionRPCMu == nil {
+		s.attentionRPCMu = make(map[string]*sync.Mutex)
+	}
+	mu := s.attentionRPCMu[gameID]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.attentionRPCMu[gameID] = mu
+	}
+	return mu
+}
+
+// setGameAttentionCurrentIfEpoch commits an RPC-fetched attention snapshot
+// (from attention/current or attention/ack) only if client is still current
+// and no push event advanced EventEpoch while the RPC was in flight.
+// Callers must hold s.attentionRPCLock(gameID) so concurrent attention RPCs
+// for the same game never interleave. Returns the authoritative current
+// attention item after the check.
+func (s *Server) setGameAttentionCurrentIfEpoch(gameID string, client *gabp.Client, expectedEpoch uint64, attention *gabp.AttentionItem) *gabp.AttentionItem {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if client != nil && s.gabpClients[gameID] != client {
+		return nil
+	}
+	state := s.gabpAttention[gameID]
+	if state != nil && state.EventEpoch != expectedEpoch {
+		return cloneAttentionItem(state.Current)
+	}
+	s.setGameAttentionCurrentLocked(gameID, attention)
+	return cloneAttentionItem(attention)
+}
+
+func (s *Server) acknowledgeAttention(gameID string, client *gabp.Client, attentionID string, timeout time.Duration) (*gabp.AttentionAckResult, error) {
+	rpcMu := s.attentionRPCLock(gameID)
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+
+	if !client.DrainEvents(attentionRefreshTimeout) {
+		s.log.Warnw("timed out draining GABP attention events before ack", "gameId", gameID, "attentionId", attentionID)
+	}
+	epochBefore := s.attentionEventEpoch(gameID)
+	result, err := client.AcknowledgeAttentionWithTimeout(attentionID, timeout)
+	if err != nil {
+		return nil, err
+	}
+	if !client.DrainEvents(attentionRefreshTimeout) {
+		s.log.Warnw("timed out draining GABP attention events after ack; preserving cached attention state", "gameId", gameID, "attentionId", attentionID)
+		return result, nil
+	}
+	if result.Acknowledged || result.CurrentAttention != nil {
+		s.setGameAttentionCurrentIfEpoch(gameID, client, epochBefore, result.CurrentAttention)
+	}
+	return result, nil
+}
+
 func (s *Server) clearGameAttentionState(gameID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -115,12 +177,6 @@ func (s *Server) clearGameAttentionState(gameID string) {
 
 func (s *Server) clearGameAttentionStateLocked(gameID string) {
 	delete(s.gabpAttention, gameID)
-}
-
-func (s *Server) getGameAttentionState(gameID string) *gameAttentionState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return cloneGameAttentionState(s.gabpAttention[gameID])
 }
 
 func (s *Server) getCurrentBlockingAttention(gameID string) *gabp.AttentionItem {
@@ -145,45 +201,155 @@ func (s *Server) setupGABPAttention(gameID string, client *gabp.Client, timeout 
 		return
 	}
 
+	s.mu.Lock()
+	if s.gabpClients[gameID] != client {
+		s.mu.Unlock()
+		return
+	}
 	if !client.SupportsAttention() {
-		s.setGameAttentionSupport(gameID, false)
+		s.setGameAttentionSupportLocked(gameID, false)
+		s.mu.Unlock()
 		return
 	}
-
-	s.setGameAttentionSupport(gameID, true)
-
-	if current, err := client.GetCurrentAttentionWithTimeout(timeout); err != nil {
-		s.log.Warnw("failed to query current attention state during setup", "gameId", gameID, "error", err)
-	} else {
-		s.setGameAttentionCurrent(gameID, current)
+	state := s.gabpAttention[gameID]
+	if state == nil {
+		state = &gameAttentionState{}
+		s.gabpAttention[gameID] = state
 	}
+	state.Supported = true
+	state.EventsSubscribed = false
+	state.EventDecodeFailed = false
+	state.LastUpdatedAt = time.Now().UTC()
+	s.mu.Unlock()
 
+	// Subscribe to attention lifecycle events FIRST, then fetch the initial
+	// snapshot so no item opened in the gap between query and subscribe can be
+	// missed. Only mark EventsSubscribed=true when BOTH subscribe and the
+	// authoritative initial snapshot succeed for this still-current client.
 	channels := gabp.AttentionChannels(client.GetCapabilities())
-	if len(channels) == 0 {
-		return
+	subscribedAll := false
+	if len(channels) > 0 {
+		if err := client.SubscribeEventsWithTimeout(channels, func(channel string, seq int, payload interface{}) {
+			s.handleGABPAttentionEventForClient(gameID, client, channel, seq, payload)
+		}, timeout); err != nil {
+			s.log.Warnw("failed to subscribe to GABP attention events", "gameId", gameID, "error", err)
+		} else {
+			subscribedAll = hasAllAttentionLifecycleChannels(channels)
+		}
 	}
 
-	if err := client.SubscribeEventsWithTimeout(channels, func(channel string, seq int, payload interface{}) {
-		s.handleGABPAttentionEvent(gameID, channel, seq, payload)
-	}, timeout); err != nil {
-		s.log.Warnw("failed to subscribe to GABP attention events", "gameId", gameID, "error", err)
+	// Serialize attention RPCs for this game so setup cannot interleave with
+	// refreshCurrentAttention or acknowledgeAttention. Capture EventEpoch right
+	// before querying attention/current so events that arrived during subscribe
+	// do not cause setup to discard the snapshot.
+	rpcMu := s.attentionRPCLock(gameID)
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+
+	preDrained := client.DrainEvents(timeout)
+	epochBefore := s.attentionEventEpoch(gameID)
+	current, err := client.GetCurrentAttentionWithTimeout(timeout)
+	if err != nil {
+		s.log.Warnw("failed to query current attention state during setup", "gameId", gameID, "error", err)
+		return
+	}
+	postDrained := client.DrainEvents(timeout)
+	if !preDrained || !postDrained {
+		s.log.Warnw("timed out draining GABP attention events during setup; leaving attention gate in polling mode", "gameId", gameID)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gabpClients[gameID] != client {
+		return
+	}
+	st := s.gabpAttention[gameID]
+	if st == nil {
+		st = &gameAttentionState{Supported: true}
+		s.gabpAttention[gameID] = st
+	}
+	// If any push event arrived while GetCurrentAttentionWithTimeout was in
+	// flight (or events failed to drain), keep the event-driven state instead
+	// of overwriting it with the snapshot.
+	if postDrained && st.EventEpoch == epochBefore {
+		s.setGameAttentionCurrentLocked(gameID, current)
+	}
+	if subscribedAll && !st.EventDecodeFailed && preDrained && postDrained {
+		st.EventsSubscribed = true
 	}
 }
 
-func (s *Server) handleGABPAttentionEvent(gameID string, channel string, seq int, payload interface{}) {
-	attention, err := decodeAttentionPayload(payload)
-	if err != nil {
-		s.log.Warnw("failed to decode GABP attention payload", "gameId", gameID, "channel", channel, "seq", seq, "error", err)
+func hasAllAttentionLifecycleChannels(channels []string) bool {
+	var opened, updated, cleared bool
+	for _, ch := range channels {
+		switch ch {
+		case gabp.AttentionOpenedChannel:
+			opened = true
+		case gabp.AttentionUpdatedChannel:
+			updated = true
+		case gabp.AttentionClearedChannel:
+			cleared = true
+		}
+	}
+	return opened && updated && cleared
+}
+
+func (s *Server) isAttentionEventSubscribed(gameID string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state := s.gabpAttention[gameID]
+	return state != nil && state.EventsSubscribed
+}
+
+func (s *Server) handleGABPAttentionEventForClient(gameID string, client *gabp.Client, channel string, seq int, payload interface{}) {
+	switch channel {
+	case gabp.AttentionOpenedChannel, gabp.AttentionUpdatedChannel, gabp.AttentionClearedChannel:
+	default:
 		return
 	}
 
+	attention, err := decodeAttentionPayload(payload)
+	if err != nil {
+		s.log.Warnw("failed to decode GABP attention payload", "gameId", gameID, "channel", channel, "seq", seq, "error", err)
+		s.mu.Lock()
+		if s.gabpClients[gameID] == client {
+			st := s.gabpAttention[gameID]
+			if st == nil {
+				st = &gameAttentionState{Supported: true}
+				s.gabpAttention[gameID] = st
+			}
+			st.EventDecodeFailed = true
+			st.EventsSubscribed = false
+		}
+		s.mu.Unlock()
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gabpClients[gameID] != client {
+		return
+	}
+	state := s.gabpAttention[gameID]
+	if state == nil {
+		state = &gameAttentionState{Supported: true}
+		s.gabpAttention[gameID] = state
+	}
+	state.EventEpoch++
+
+	// GABP Client dispatches events strictly in TCP arrival order, so opened,
+	// updated, and cleared transitions are applied in wire order.
 	switch channel {
 	case gabp.AttentionOpenedChannel, gabp.AttentionUpdatedChannel:
-		s.setGameAttentionCurrent(gameID, attention)
+		state.Supported = true
+		state.Current = cloneAttentionItem(attention)
+		state.LastUpdatedAt = time.Now().UTC()
 	case gabp.AttentionClearedChannel:
-		s.setGameAttentionCurrent(gameID, nil)
-	default:
-		return
+		if state.Current == nil || attention == nil || strings.TrimSpace(attention.AttentionID) == "" || state.Current.AttentionID == attention.AttentionID {
+			state.Current = nil
+		}
+		state.Supported = true
+		state.LastUpdatedAt = time.Now().UTC()
 	}
 
 	s.log.Debugw("updated attention state from GABP event", "gameId", gameID, "channel", channel, "seq", seq)
@@ -217,16 +383,59 @@ func (s *Server) refreshCurrentAttention(gameID string, client *gabp.Client, tim
 		return nil, nil
 	}
 
+	rpcMu := s.attentionRPCLock(gameID)
+	rpcMu.Lock()
+	defer rpcMu.Unlock()
+
+	preDrained := client.DrainEvents(timeout)
+	if !preDrained {
+		s.log.Warnw("timed out draining GABP attention events before refresh", "gameId", gameID)
+	}
+	epochBefore := s.attentionEventEpoch(gameID)
 	current, err := client.GetCurrentAttentionWithTimeout(timeout)
 	if err != nil {
 		if strings.Contains(err.Error(), "attention/current") || strings.Contains(err.Error(), "GABP error 32601") {
 			s.setGameAttentionSupport(gameID, false)
 		}
-		return s.getCurrentBlockingAttention(gameID), err
+		if cached := s.getCurrentBlockingAttention(gameID); cached != nil {
+			return cached, err
+		}
+		if !preDrained {
+			return nil, fmt.Errorf("%w: %v", errAttentionDrainTimeout, err)
+		}
+		return nil, err
+	}
+	if !client.DrainEvents(timeout) {
+		s.log.Warnw("timed out draining GABP attention events after refresh; preserving cached attention state", "gameId", gameID)
+		if cached := s.getCurrentBlockingAttention(gameID); cached != nil {
+			return cached, nil
+		}
+		if current != nil && current.Blocking && !strings.EqualFold(current.State, "cleared") {
+			return current, nil
+		}
+		return nil, errAttentionDrainTimeout
 	}
 
-	s.setGameAttentionCurrent(gameID, current)
-	return current, nil
+	authoritative := s.setGameAttentionCurrentIfEpoch(gameID, client, epochBefore, current)
+	return authoritative, nil
+}
+
+func buildAttentionUnverifiedToolResult(gameID string, exposedToolName string) *ToolResult {
+	return &ToolResult{
+		Content: []Content{{
+			Type: "text",
+			Text: fmt.Sprintf("Blocked '%s' for game '%s': timed out draining pending GABP attention events. Retry or check games_status before calling game tools.", exposedToolName, gameID),
+		}},
+		IsError: true,
+		StructuredContent: map[string]interface{}{
+			"error":    "attention_state_unverified",
+			"code":     "attention_state_unverified",
+			"gameId":   gameID,
+			"tool":     exposedToolName,
+			"blocked":  true,
+			"executed": false,
+		},
+	}
 }
 
 func (s *Server) enforceAttentionGate(gameID string, exposedToolName string, client *gabp.Client) *ToolResult {
@@ -234,12 +443,34 @@ func (s *Server) enforceAttentionGate(gameID string, exposedToolName string, cli
 		return nil
 	}
 
-	current, err := s.refreshCurrentAttention(gameID, client, attentionRefreshTimeout)
-	if err != nil {
-		s.log.Warnw("failed to refresh current attention state before tool dispatch", "gameId", gameID, "tool", exposedToolName, "error", err)
+	// Drain any already-queued wire events BEFORE checking EventsSubscribed so
+	// a queued malformed event that disables push mode is observed before we
+	// decide whether cached state can be trusted. If draining times out, fail
+	// closed so a pending blocking event cannot be bypassed.
+	if !client.DrainEvents(attentionRefreshTimeout) {
+		s.log.Warnw("timed out draining GABP attention events before gate check; blocking tool call", "gameId", gameID, "tool", exposedToolName)
+		if cached := s.getCurrentBlockingAttention(gameID); cached != nil {
+			return buildAttentionBlockedToolResult(gameID, exposedToolName, cached)
+		}
+		return buildAttentionUnverifiedToolResult(gameID, exposedToolName)
 	}
-	if current == nil {
+
+	var current *gabp.AttentionItem
+	if s.isAttentionEventSubscribed(gameID) {
+		// Push events keep gabpAttention up to date; avoid an RPC per call.
 		current = s.getCurrentBlockingAttention(gameID)
+	} else {
+		var err error
+		current, err = s.refreshCurrentAttention(gameID, client, attentionRefreshTimeout)
+		if err != nil {
+			s.log.Warnw("failed to refresh current attention state before tool dispatch", "gameId", gameID, "tool", exposedToolName, "error", err)
+		}
+		if current == nil {
+			current = s.getCurrentBlockingAttention(gameID)
+		}
+		if current == nil && errors.Is(err, errAttentionDrainTimeout) {
+			return buildAttentionUnverifiedToolResult(gameID, exposedToolName)
+		}
 	}
 	if current == nil || !current.Blocking || strings.EqualFold(current.State, "cleared") {
 		return nil
@@ -332,14 +563,20 @@ func normalizeAttentionPolicyToken(value string) string {
 
 func buildAttentionBlockedToolResult(gameID string, toolName string, attention *gabp.AttentionItem) *ToolResult {
 	summary := ""
-	if attention != nil && strings.TrimSpace(attention.Summary) != "" {
-		summary = fmt.Sprintf(" Summary: %s.", attention.Summary)
+	ackArgs := map[string]interface{}{"gameId": gameID}
+	if attention != nil {
+		if strings.TrimSpace(attention.Summary) != "" {
+			summary = fmt.Sprintf(" Summary: %s.", attention.Summary)
+		}
+		if strings.TrimSpace(attention.AttentionID) != "" {
+			ackArgs["attentionId"] = attention.AttentionID
+		}
 	}
 
 	return &ToolResult{
 		Content: []Content{{
 			Type: "text",
-			Text: fmt.Sprintf("Tool call %q for game %q was not executed because important game information requires acknowledgement.%s Review it with games_get_attention, acknowledge it with games_ack_attention, then retry the original call.", toolName, gameID, summary),
+			Text: fmt.Sprintf("Blocked %q on %q: open attention requires acknowledgement.%s Acknowledge with games_ack_attention (or pass ackAttentionId on games_call_tool), then retry.", toolName, gameID, summary),
 		}},
 		StructuredContent: map[string]interface{}{
 			"executed":  false,
@@ -347,6 +584,9 @@ func buildAttentionBlockedToolResult(gameID string, toolName string, attention *
 			"gameId":    gameID,
 			"tool":      toolName,
 			"attention": attention,
+			"nextActions": []map[string]interface{}{
+				mcpNextAction("games_ack_attention", ackArgs, "Acknowledge this attention item before retrying."),
+			},
 		},
 		IsError: true,
 	}

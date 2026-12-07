@@ -19,13 +19,13 @@ Stable core tools:
 - games_stop          - Stop a game gracefully
 - games_kill          - Force terminate a game
 - games_status        - Check game status
-- games_tool_names    - Compact mirrored-tool discovery
-- games_tool_detail   - Detailed schema for one tool
+- games_tool_names    - Compact mirrored-tool discovery (supports `|` multi-term `query`)
+- games_tool_detail   - Detailed schema for one tool (`tool`) or a batch (`tools: [...]`)
 - games_tools         - Rich compatibility listing
-- games_connect       - Reattach to a running game's GABP server
+- games_connect       - Reattach to a running game's GABP server (fast-fails with `game_exited` if process died)
 - games_get_attention - Inspect the current blocking attention item
 - games_ack_attention - Acknowledge attention and resume normal calls
-- games_call_tool     - Call a mirrored tool through the stable core surface
+- games_call_tool     - Call a mirrored tool (supports optional `maxResultChars` and `ackAttentionId`)
 ```
 
 Legacy dotted names such as `games.list` are accepted as call aliases, but

@@ -124,7 +124,6 @@ Binaries** workflow after **Tests** passes.
 - `internal/mcp` - MCP server (stdio and HTTP), tool names, attention gate,
   GABP connector.
 - `internal/gabp` - GABP client and attention protocol.
-- `internal/mirror` - mirrors game-side tools onto the MCP surface.
 - `internal/lifecycle` - start/stop/status state machine.
 - `internal/process` - launching, liveness, runtime state, hooks, recovery.
 - `internal/config` - game config, profiles, bridge config, locks, paths.

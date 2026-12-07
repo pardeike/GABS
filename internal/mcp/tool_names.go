@@ -22,11 +22,34 @@ type gameToolAlias struct {
 }
 
 func safeMCPToolName(gameID, gabpName string, maxLength int) string {
+	// Collapse redundant gameID prefix when the bridge already namespaces its
+	// tool with the same gameID (e.g. gameID="factory", gabpName="factory/ping"
+	// -> "factory_ping" instead of "factory_factory_ping").
+	effectiveGABP := gabpName
+	if gameID != "" {
+		for _, sep := range []string{"/", ".", "_"} {
+			if strings.HasPrefix(effectiveGABP, gameID+sep) && len(effectiveGABP) > len(gameID)+1 {
+				effectiveGABP = effectiveGABP[len(gameID)+1:]
+				break
+			}
+		}
+	}
+	return buildSafeMCPToolName(gameID, effectiveGABP, gabpName, maxLength)
+}
+
+// uncollapsedSafeMCPToolName returns the pre-collapse strict-safe name (e.g.
+// "factory_factory_ping") so legacy clients/prompts using the doubled prefix
+// continue to resolve via alias lookup.
+func uncollapsedSafeMCPToolName(gameID, gabpName string, maxLength int) string {
+	return buildSafeMCPToolName(gameID, gabpName, gabpName, maxLength)
+}
+
+func buildSafeMCPToolName(gameID, effectiveGABP, hashGABP string, maxLength int) string {
 	base := strings.Builder{}
-	base.Grow(len(gameID) + 1 + len(gabpName))
+	base.Grow(len(gameID) + 1 + len(effectiveGABP))
 
 	lastUnderscore := false
-	for _, r := range gameID + "_" + gabpName {
+	for _, r := range gameID + "_" + effectiveGABP {
 		valid := (r >= 'a' && r <= 'z') ||
 			(r >= 'A' && r <= 'Z') ||
 			(r >= '0' && r <= '9') ||
@@ -58,7 +81,7 @@ func safeMCPToolName(gameID, gabpName string, maxLength int) string {
 		return name
 	}
 
-	hash := stableToolNameHash(gameID + "/" + gabpName)
+	hash := stableToolNameHash(gameID + "/" + hashGABP)
 	suffix := "_" + hash
 	prefixLength := maxLength - len(suffix)
 	if prefixLength <= 0 {
@@ -198,6 +221,11 @@ func toolNameAliases(gameID string, tool Tool) []string {
 		add(localLegacyMCPToolName(gabpName))
 		add(legacyMCPToolName(gameID, gabpName))
 		add(qualifiedGABPToolName(gameID, gabpName))
+		if gameID != "" {
+			if uncollapsed := uncollapsedSafeMCPToolName(gameID, gabpName, 64); uncollapsed != safeMCPToolName(gameID, gabpName, 64) {
+				add(uncollapsed)
+			}
+		}
 	}
 	addWithGamePrefixStripped(toolMetaString(tool, toolMetaQualifiedGABPName))
 	addWithGamePrefixStripped(toolMetaString(tool, toolMetaLegacyName))
