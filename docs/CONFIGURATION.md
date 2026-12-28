@@ -1050,9 +1050,9 @@ With `stopProcessName` set, GABS:
    (`games_kill`).
 
 The action and its verification scans are bounded by the persisted operation
-deadline. Windows uses context-bound `tasklist`/`taskkill`; macOS uses
-context-bound `pgrep` plus standard process signals; Linux scans `/proc` and
-uses standard process signals.
+deadline. Windows reads the process table directly and uses context-bound
+`taskkill`; macOS uses context-bound `pgrep` plus standard process signals;
+Linux scans `/proc` and uses standard process signals.
 
 Common process names:
 

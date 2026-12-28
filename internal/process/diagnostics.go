@@ -22,9 +22,9 @@ func callFindProcessesByName(name string) ([]int, error) {
 }
 
 // callFindProcessesByNameContext is the lifecycle-safe process-name lookup.
-// On macOS and Windows the production implementation uses CommandContext for
-// pgrep/tasklist, so an expired persisted operation cannot leave a utility
-// running (or proceed to signal stale matches) after its deadline.
+// On macOS the production implementation uses CommandContext for pgrep, so an
+// expired persisted operation cannot leave a utility running (or proceed to
+// signal stale matches) after its deadline. Linux and Windows scan in-process.
 func callFindProcessesByNameContext(ctx context.Context, name string) ([]int, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -59,7 +59,7 @@ func SetFindProcessesByNameForTesting(fn func(string) ([]int, error)) func() {
 }
 
 // SetFindProcessesByNameContextForTesting overrides process-name lookup with
-// a context-aware probe. Deadline tests use it to model a pgrep/tasklist call
+// a context-aware probe. Deadline tests use it to model a pgrep call
 // that remains blocked until the operation cancels it.
 func SetFindProcessesByNameContextForTesting(fn func(context.Context, string) ([]int, error)) func() {
 	findProcessesByNameMu.Lock()

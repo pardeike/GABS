@@ -1099,40 +1099,14 @@ func findProcessesByName(ctx context.Context, name string) ([]int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	var pids []int
-
 	switch runtime.GOOS {
 	case "windows":
-		// Use tasklist command on Windows
-		cmd := exec.CommandContext(ctx, "tasklist", "/FI", "IMAGENAME eq "+name, "/FO", "CSV", "/NH")
-		output, err := cmd.Output()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, err
-		}
-
-		lines := strings.Split(string(output), "\n")
-		for _, line := range lines {
-			if strings.Contains(line, name) {
-				// Parse CSV: "ProcessName","PID","SessionName","Session#","MemUsage"
-				parts := strings.Split(line, ",")
-				if len(parts) >= 2 {
-					pidStr := strings.Trim(parts[1], "\"")
-					if pid, err := strconv.Atoi(pidStr); err == nil {
-						pids = append(pids, pid)
-					}
-				}
-			}
-		}
+		return findWindowsProcessesByName(ctx, name)
 	case "linux":
 		return findLinuxProcessesByName(ctx, name)
 	default:
 		return findProcessesByNameWithPgrep(ctx, name)
 	}
-
-	return pids, nil
 }
 
 func findProcessesByNameWithPgrep(ctx context.Context, name string) ([]int, error) {
