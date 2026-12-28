@@ -94,9 +94,10 @@ func TestConnectFailureCarriesAttribution(t *testing.T) {
 		Games:   map[string]config.GameConfig{"g": {ID: "g", Name: "G", LaunchMode: "DirectPath", Target: "/opt/game"}},
 	}, 0, 0)
 	// A running claim with an endpoint nothing is listening on → connect fails.
+	// The short timeout only ends the retries sooner than the 15 s default.
 	seedClaimEndpointForTest(t, dir, "g", 46111, "tok")
 
-	_, structured := callTool(t, s, "games.connect", map[string]interface{}{"gameId": "g"})
+	_, structured := callTool(t, s, "games.connect", map[string]interface{}{"gameId": "g", "timeout": 1})
 	code, _ := structured["code"].(string)
 	if code == "" {
 		t.Fatalf("a connect failure must carry a stable code: %#v", structured)

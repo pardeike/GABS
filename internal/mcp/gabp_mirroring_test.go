@@ -276,7 +276,7 @@ func TestGABPConnectionBackoffLogic(t *testing.T) {
 	backoffMax := 5 * time.Second
 
 	// This will fail to connect to a non-existent server, but it should try with proper backoff
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	err := client.Connect(ctx, "127.0.0.1:12345", "fake-token", backoffMin, backoffMax)
 
