@@ -6252,12 +6252,20 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 
 	for {
 		var msg Message
+		var rejected *util.MessageError
 		if err := reader.ReadJSON(&msg); err != nil {
 			if err == io.EOF {
 				break
 			}
 			s.log.Errorw("failed to read message", "error", err)
-			continue
+			// Only errors that cost a single message leave a next one to read.
+			// Retrying any other error would fail the same way forever.
+			if !errors.As(err, &rejected) && !util.IsFrameProtocolError(err) {
+				return fmt.Errorf("failed to read message: %w", err)
+			}
+			if rejected == nil || !rejected.TooLarge {
+				continue
+			}
 		}
 
 		if !writerRegistered {
@@ -6268,9 +6276,13 @@ func (s *Server) Serve(r io.Reader, w io.Writer) error {
 			writerRegistered = true
 		}
 
-		s.log.Debugw("received message", "method", msg.Method, "id", msg.ID)
-
-		response := s.handleMessage(&msg)
+		var response *Message
+		if rejected != nil {
+			response = NewError(rejected.ID, -32600, "Request too large", rejected.Error())
+		} else {
+			s.log.Debugw("received message", "method", msg.Method, "id", msg.ID)
+			response = s.handleMessage(&msg)
+		}
 		if response != nil {
 			if err := writer.WriteJSON(response); err != nil {
 				s.log.Errorw("failed to write response", "error", err)

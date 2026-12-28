@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -264,14 +265,76 @@ func (w *NewlineFrameWriter) WriteJSON(obj interface{}) error {
 // NewlineFrameReader reads newline-delimited JSON messages
 type NewlineFrameReader struct {
 	scanner *bufio.Scanner
+	// head is the start of a line over maxLineBytes, set while the rest of
+	// that line is being skipped.
+	head []byte
+}
+
+const (
+	maxLineBytes = 10 * 1024 * 1024
+	// idWindow is how much of each end of an oversized line is searched for
+	// the request ID.
+	idWindow = 256
+)
+
+// MessageError reports one message that could not be used. The stream is still
+// in sync, so the next read can succeed. Any other read error is permanent.
+type MessageError struct {
+	Err error
+	// TooLarge is set when the message was skipped for its size. ID is then
+	// its raw JSON request ID, or null if that was not found.
+	TooLarge bool
+	ID       json.RawMessage
+}
+
+func (e *MessageError) Error() string { return e.Err.Error() }
+func (e *MessageError) Unwrap() error { return e.Err }
+
+// Clients write the ID either before the params or as the last field. Both
+// patterns are anchored to the message's own braces, so an "id" inside the
+// params cannot match.
+var (
+	leadingID  = regexp.MustCompile(`^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?"id"\s*:\s*(-?\d+|"[^"\\]*")\s*,`)
+	trailingID = regexp.MustCompile(`,\s*"id"\s*:\s*(-?\d+|"[^"\\]*")\s*\}\s*$`)
+)
+
+func oversizedMessageID(head, tail []byte) json.RawMessage {
+	match := leadingID.FindSubmatch(head)
+	if match == nil {
+		match = trailingID.FindSubmatch(tail)
+	}
+	if match == nil || !json.Valid(match[1]) {
+		return json.RawMessage("null")
+	}
+	return append(json.RawMessage(nil), match[1]...)
 }
 
 // NewNewlineFrameReader creates a newline frame reader
 func NewNewlineFrameReader(r io.Reader) *NewlineFrameReader {
-	scanner := bufio.NewScanner(r)
+	reader := &NewlineFrameReader{scanner: bufio.NewScanner(r)}
 	// Increase buffer size to handle large messages (MCP spec mentions 10MB+)
-	scanner.Buffer(make([]byte, 64*1024), 10*1024*1024)
-	return &NewlineFrameReader{scanner: scanner}
+	reader.scanner.Buffer(make([]byte, 64*1024), maxLineBytes)
+	reader.scanner.Split(reader.split)
+	return reader
+}
+
+// split is bufio.ScanLines, except that it skips a line that fills the buffer
+// and returns only its end. Scanner itself would fail every later read.
+func (r *NewlineFrameReader) split(data []byte, atEOF bool) (int, []byte, error) {
+	if r.head == nil {
+		advance, token, err := bufio.ScanLines(data, atEOF)
+		if advance > 0 || len(data) < maxLineBytes {
+			return advance, token, err
+		}
+		r.head = append(r.head, data[:idWindow]...)
+	}
+	if i := bytes.IndexByte(data, '\n'); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return max(0, len(data)-idWindow), nil, nil
 }
 
 // UnmarshalPreservingNumbers decodes JSON with json.Number for all numeric
@@ -302,7 +365,19 @@ func (r *NewlineFrameReader) ReadJSON(obj interface{}) error {
 		}
 		return io.EOF
 	}
-	return UnmarshalPreservingNumbers(r.scanner.Bytes(), obj)
+	if r.head != nil {
+		id := oversizedMessageID(r.head, r.scanner.Bytes())
+		r.head = nil
+		return &MessageError{Err: fmt.Errorf("message exceeds the %d byte limit", maxLineBytes), TooLarge: true, ID: id}
+	}
+	return decodeMessage(r.scanner.Bytes(), obj)
+}
+
+func decodeMessage(data []byte, obj interface{}) error {
+	if err := UnmarshalPreservingNumbers(data, obj); err != nil {
+		return &MessageError{Err: err}
+	}
+	return nil
 }
 
 // AutoFrameReader detects the incoming stream framing and reads messages accordingly.
@@ -342,7 +417,7 @@ func (r *AutoFrameReader) ReadJSON(obj interface{}) error {
 		if err != nil {
 			return err
 		}
-		return UnmarshalPreservingNumbers(data, obj)
+		return decodeMessage(data, obj)
 	case FramingNewline:
 		if r.newlineReader == nil {
 			r.newlineReader = NewNewlineFrameReader(r.reader)

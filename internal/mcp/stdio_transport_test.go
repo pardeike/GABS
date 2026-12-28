@@ -3,10 +3,12 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pardeike/gabs/internal/util"
 )
@@ -224,5 +226,63 @@ func TestServeIgnoresInitializedNotification(t *testing.T) {
 
 	if _, err := reader.ReadMessage(); err != io.EOF {
 		t.Fatalf("expected no response for initialized notification, got err=%v", err)
+	}
+}
+
+func TestServeAnswersOversizedLineAndKeepsServing(t *testing.T) {
+	server := NewServerForTesting(t, util.NewLogger("error"))
+	stdin := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"a":"` + strings.Repeat("x", 11<<20) + `"}}` + "\n" +
+		"\n" + // a blank line is not the end of the stream
+		`{"jsonrpc":"2.0","id":2,"method":"initialize"}` + "\n"
+
+	var stdout bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(strings.NewReader(stdin), &stdout) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("serve is stuck on the oversized line")
+	}
+
+	decoder := json.NewDecoder(&stdout)
+	var rejected, initialized Message
+	if err := decoder.Decode(&rejected); err != nil {
+		t.Fatalf("read rejection: %v", err)
+	}
+	if rejected.ID != float64(1) || rejected.Error == nil || rejected.Error.Code != -32600 {
+		t.Fatalf("unexpected rejection: %+v", rejected)
+	}
+	if err := decoder.Decode(&initialized); err != nil {
+		t.Fatalf("read next response: %v", err)
+	}
+	if initialized.ID != float64(2) || initialized.Result == nil {
+		t.Fatalf("unexpected next response: %+v", initialized)
+	}
+}
+
+// brokenReader fails a few reads, then ends, so that a loop that retries
+// finishes the test instead of hanging it.
+type brokenReader struct{ reads int }
+
+func (r *brokenReader) Read([]byte) (int, error) {
+	if r.reads++; r.reads > 5 {
+		return 0, io.EOF
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func TestServeEndsOnPermanentReadError(t *testing.T) {
+	server := NewServerForTesting(t, util.NewLogger("error"))
+	stdin := &brokenReader{}
+	if err := server.Serve(stdin, io.Discard); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("serve = %v after %d reads, want the read error", err, stdin.reads)
+	}
+
+	// Neither framing starts like this, and no later read can change that.
+	if err := server.Serve(strings.NewReader("hello\n"), io.Discard); err == nil {
+		t.Fatal("serve accepted a stream with unknown framing")
 	}
 }

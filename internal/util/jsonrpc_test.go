@@ -3,6 +3,7 @@ package util
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -214,5 +215,48 @@ func TestUnmarshalPreservingNumbersRejectsTrailingData(t *testing.T) {
 		if err := UnmarshalPreservingNumbers([]byte(bad), &v); err == nil {
 			t.Fatalf("trailing data must be rejected: %q", bad)
 		}
+	}
+}
+
+func TestAutoFrameReaderSkipsOnlyTheOversizedLine(t *testing.T) {
+	big := strings.Repeat("x", maxLineBytes)
+	for name, test := range map[string]struct{ line, wantID string }{
+		"id first":            {`{"jsonrpc":"2.0","id":7,"params":{"a":"` + big + `","id":1}}`, `7`},
+		"id last":             {`{"method":"m","params":{"id":1,"a":"` + big + `"},"jsonrpc":"2.0","id":"q-7"}`, `"q-7"`},
+		"id only in params":   {`{"method":"m","params":{"id":1,"a":"` + big + `","id":2}}`, `null`},
+		"several times limit": {`{"id":7,"a":"` + strings.Repeat(big, 3) + `"}`, `7`},
+		"invalid id literal":  {`{"id":007,"a":"` + big + `"}`, `null`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := NewAutoFrameReader(strings.NewReader(`{"id":1}` + "\n" + test.line + "\r\n" + `{"id":2}` + "\n"))
+			var msg Message
+			if err := reader.ReadJSON(&msg); err != nil {
+				t.Fatalf("message before: %v", err)
+			}
+			var rejected *MessageError
+			if err := reader.ReadJSON(&msg); !errors.As(err, &rejected) || !rejected.TooLarge {
+				t.Fatalf("oversized message error = %v", err)
+			}
+			if string(rejected.ID) != test.wantID {
+				t.Fatalf("id = %s, want %s", rejected.ID, test.wantID)
+			}
+			msg = Message{}
+			if err := reader.ReadJSON(&msg); err != nil || msg.ID != json.Number("2") {
+				t.Fatalf("message after = %#v, %v", msg.ID, err)
+			}
+			if err := reader.ReadJSON(&msg); err != io.EOF {
+				t.Fatalf("end = %v, want EOF", err)
+			}
+		})
+	}
+}
+
+func TestAutoFrameReaderAcceptsLineJustUnderTheLimit(t *testing.T) {
+	frame := `{"id":1,"method":"` + "\"}\n"
+	method := strings.Repeat("x", maxLineBytes-len(frame))
+	var msg Message
+	err := NewAutoFrameReader(strings.NewReader(`{"id":1,"method":"` + method + "\"}\n")).ReadJSON(&msg)
+	if err != nil || msg.Method != method {
+		t.Fatalf("got %d method bytes, %v", len(msg.Method), err)
 	}
 }
