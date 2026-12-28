@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
+	"github.com/pardeike/gabs/internal/bloodaccel"
 )
 
 // FrameReader interface for JSON frame readers.
@@ -299,6 +300,9 @@ var (
 )
 
 func oversizedMessageID(head, tail []byte) json.RawMessage {
+	if raw, ok := bloodaccel.OversizedMessageID(head, tail); ok {
+		return json.RawMessage(raw)
+	}
 	match := leadingID.FindSubmatch(head)
 	if match == nil {
 		match = trailingID.FindSubmatch(tail)

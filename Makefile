@@ -52,6 +52,19 @@ verify:
 		fi; \
 	done; printf 'ok\n'
 
+# Build the native Blood acceleration library (optional; Go falls back cleanly)
+.PHONY: build-blood
+build-blood:
+	@mkdir -p build
+	@ext=so; case "$$(uname -s 2>/dev/null || echo Windows)" in Darwin) ext=dylib;; MINGW*|MSYS*|CYGWIN*|Windows*) ext=dll;; esac; \
+	prefix=lib; if [ "$$ext" = "dll" ]; then prefix=""; fi; \
+	cd blood && blood build --release --emit cdylib -o "../build/$${prefix}gabs_blood.$$ext"
+
+# Run Blood unit tests, type-check, and lint
+.PHONY: test-blood
+test-blood:
+	cd blood && blood test && blood check && blood lint
+
 # Clean build artifacts
 .PHONY: clean
 clean:
@@ -83,6 +96,8 @@ build-all:
 help:
 	@echo "Available targets:"
 	@echo "  build        - Build the GABS binary with version information"
+	@echo "  build-blood  - Build the optional Blood native acceleration library"
+	@echo "  test-blood   - Run Blood tests, type-check, and lint"
 	@echo "  build-debug  - Build with debug symbols"
 	@echo "  test         - Run all tests"
 	@echo "  verify       - Build, run tests, and scan public docs with local logs"

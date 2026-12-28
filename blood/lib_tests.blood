@@ -1,0 +1,102 @@
+priv fn assert_bytes_eq(buf: Vec<u8>, n: i64, expected: str) {
+  assert(n >= 0)
+  assert(n.to_u64() == expected.len())
+  let i: u64 = 0
+  while i < expected.len() {
+    assert(buf[i] == expected.byte(i))
+    i += 1
+  }
+}
+
+priv fn assert_norm(s: str, max_len: i64, expected: str) {
+  let cap: u64 = if max_len <= 0 { 64 } else { max_len.to_u64() }
+  let buf = Vec.filled<u8>(cap + 16, 0)
+  let n = normalize_openai_tool_name(std.bytes.of_str(s).view_of(), max_len, mut buf.items.slice_mut(0, buf.len()))
+  assert_bytes_eq(buf, n, expected)
+}
+
+test "openai_tool_norm" {
+  assert_norm("factory.inventory.get", 64, "factory_inventory_get")
+  assert_norm("simple_tool_name", 64, "simple_tool_name")
+  assert_norm("game-with-hyphens.tool-name", 64, "game-with-hyphens_tool-name")
+  assert_norm("very.long.tool.name.that.exceeds.the.maximum.length.allowed.by.openai", 64, "very_long_tool_name_that_exceeds_the_maximum_length_allowed_by")
+  assert_norm("factory.inventory.get.all.items.from.player.backpack.detailed", 50, "factory_inventory_get_all_items_from_player")
+  assert_norm("tool.with@special#chars!", 64, "tool_with_special_chars")
+  assert_norm("tool...with....dots", 64, "tool_with_dots")
+  assert_norm(".factory.inventory.", 64, "factory_inventory")
+  assert_norm("...", 64, "tool")
+  assert_norm("123.invalid.start", 64, "tool_123_invalid_start")
+  assert_norm("_invalid.start", 64, "invalid_start")
+  assert_norm("factory.inventory.get", 10, "factory")
+  assert_norm("inventory/get/all", 64, "inventory_get_all")
+  assert_norm("123", 1, "t")
+}
+
+test "openai_tool_validate" {
+  assert(validate_openai_tool_name(std.bytes.of_str("factory_inventory_get").view_of()) == 1)
+  assert(validate_openai_tool_name(std.bytes.of_str("factory.inventory").view_of()) == 0)
+  assert(validate_openai_tool_name(std.bytes.of_str("123abc").view_of()) == 0)
+  assert(validate_openai_tool_name(std.bytes.of_str("").view_of()) == 0)
+}
+
+test "test_vdf_extract_library_paths" {
+  let sample = """
+// comment
+"libraryfolders"
+{
+  "0"
+  {
+    "path" "D:\\SteamLibrary"
+    "apps"
+    {
+      "123456" "123"
+    }
+  }
+  "1"
+  {
+    "path" "/opt/steam/lib"
+  }
+}
+"""
+  let buf = Vec.filled<u8>(256, 0)
+  let n = vdf_extract_library_paths(std.bytes.of_str(sample).view_of(), mut buf.items.slice_mut(0, buf.len()))
+  assert_bytes_eq(buf, n, "D:\\SteamLibrary\0/opt/steam/lib\0")
+
+  // Preceding root metadata before "libraryfolders" must still extract paths
+  let reordered = """
+"meta" "1"
+"other" { "path" "/ignored" }
+"libraryfolders"
+{
+  "0" { "path" "/opt/steam/main" }
+}
+"""
+  let n2 = vdf_extract_library_paths(std.bytes.of_str(reordered).view_of(), mut buf.items.slice_mut(0, buf.len()))
+  assert_bytes_eq(buf, n2, "/opt/steam/main\0")
+}
+
+test "test_attention_bypass" {
+  assert(is_attention_bypass_tag(std.bytes.of_str("read-only").view_of()) == 1)
+  assert(is_attention_bypass_tag(std.bytes.of_str("  DIAGNOSTIC ").view_of()) == 1)
+  assert(is_attention_bypass_tag(std.bytes.of_str("mutation").view_of()) == 0)
+  assert(should_bypass_attention_name(std.bytes.of_str("factory/status/check").view_of()) == 1)
+  assert(should_bypass_attention_name(std.bytes.of_str("factory/mutate/state").view_of()) == 0)
+}
+
+test "test_oversized_message_id" {
+  let buf = Vec.filled<u8>(64, 0)
+  let h1 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"x\"").view_of()
+  let t1 = std.bytes.of_str("}}").view_of()
+  let n1 = oversized_message_id(h1, t1, mut buf.items.slice_mut(0, buf.len()))
+  assert_bytes_eq(buf, n1, "42")
+
+  let h2 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"x\"").view_of()
+  let t2 = std.bytes.of_str("},\"id\":\"req-7\"}").view_of()
+  let n2 = oversized_message_id(h2, t2, mut buf.items.slice_mut(0, buf.len()))
+  assert_bytes_eq(buf, n2, "\"req-7\"")
+
+  let h3 = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"notify\"").view_of()
+  let t3 = std.bytes.of_str("}}").view_of()
+  let n3 = oversized_message_id(h3, t3, mut buf.items.slice_mut(0, buf.len()))
+  assert(n3 == 0)
+}

@@ -4,7 +4,34 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+
+	"github.com/pardeike/gabs/internal/bloodaccel"
 )
+
+func extractVDFLibraryPaths(data []byte) ([]string, error) {
+	if paths, ok, err := bloodaccel.VDFExtractLibraryPaths(data); ok {
+		return paths, err
+	}
+	parsed, err := parseVDF(data)
+	if err != nil {
+		return nil, err
+	}
+	root := parsed
+	if nested, ok := nestedMap(parsed, "libraryfolders"); ok {
+		root = nested
+	}
+	var paths []string
+	for _, value := range root {
+		folder, ok := value.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if path, ok := stringValue(folder, "path"); ok {
+			paths = append(paths, path)
+		}
+	}
+	return paths, nil
+}
 
 func parseVDF(data []byte) (map[string]interface{}, error) {
 	tokens, err := scanVDFTokens(string(data))

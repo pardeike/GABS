@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pardeike/gabs/internal/bloodaccel"
 	"github.com/pardeike/gabs/internal/config"
 	"github.com/pardeike/gabs/internal/gabp"
 )
@@ -516,12 +517,36 @@ func (s *Server) shouldBypassAttentionGateForRequest(gameID string, toolNames ..
 }
 
 func isAttentionBypassTag(tag string) bool {
+	if bypass, ok := bloodaccel.IsAttentionBypassTag(tag); ok {
+		return bypass
+	}
 	normalized := normalizeAttentionPolicyToken(tag)
 	_, ok := attentionGateBypassTags[normalized]
 	return ok
 }
 
 func shouldBypassAttentionGate(toolNames ...string) bool {
+	if bloodaccel.Available() {
+		for _, toolName := range toolNames {
+			if bypass, ok := bloodaccel.ShouldBypassAttentionName(toolName); ok {
+				if bypass {
+					return true
+				}
+				continue
+			}
+			normalized := strings.TrimSpace(toolName)
+			if normalized == "" {
+				continue
+			}
+			for _, token := range attentionPolicyTokens(normalized) {
+				if _, ok := attentionGateBypassNameTokens[token]; ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	for _, toolName := range toolNames {
 		normalized := strings.TrimSpace(toolName)
 		if normalized == "" {

@@ -1,0 +1,318 @@
+// Zero-allocation oversized JSON-RPC message ID extractor.
+// Matches the exact grammar of Go's leadingID and trailingID regexes plus
+// JSON validity check for the extracted ID token.
+
+priv fn jr_is_ws(b: u8) -> bool {
+  b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn jr_is_digit(b: u8) -> bool {
+  b >= '0' && b <= '9'
+}
+
+priv fn jr_match_lit(data: [u8], pos: u64, lit: str) -> bool {
+  let l = lit.len()
+  if pos + l > data.len() {
+    return false
+  }
+  let i: u64 = 0
+  while i < l {
+    if data[pos + i] != lit.byte(i) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// Validate a JSON integer (-?\d+) or unescaped ASCII JSON string ("[^"\\]*").
+// Returns 1 if valid, 0 if invalid, -1 if non-ASCII string needs Go json.Valid fallback.
+priv fn jr_valid_id_token(data: [u8], start: u64, end: u64) -> i32 {
+  if start >= end {
+    return 0
+  }
+  let first = data[start]
+  if first == '"' {
+    if end - start < 2 || data[end - 1] != '"' {
+      return 0
+    }
+    let i = start + 1
+    while i < end - 1 {
+      let c = data[i]
+      if c < 0x20 || c == '"' || c == '\\' {
+        return 0
+      }
+      if c >= 0x80 {
+        return -1
+      }
+      i += 1
+    }
+    return 1
+  }
+
+  // Integer: optional '-', then either '0' alone or [1-9][0-9]*
+  let i = start
+  if data[i] == '-' {
+    i += 1
+    if i >= end {
+      return 0
+    }
+  }
+  if data[i] == '0' {
+    if i + 1 == end {
+      return 1
+    }
+    return 0
+  }
+  if data[i] < '1' || data[i] > '9' {
+    return 0
+  }
+  i += 1
+  while i < end {
+    if !jr_is_digit(data[i]) {
+      return 0
+    }
+    i += 1
+  }
+  1
+}
+
+// Parse an ID value (-?\d+ or "[^"\\]*") starting at `pos`.
+// Returns end offset on match, or 0 on no match.
+priv fn jr_scan_id_val(data: [u8], pos: u64) -> u64 {
+  let n = data.len()
+  if pos >= n {
+    return 0
+  }
+  let b = data[pos]
+  if b == '"' {
+    let i = pos + 1
+    while i < n {
+      let c = data[i]
+      if c == '"' {
+        return i + 1
+      }
+      if c == '\\' {
+        return 0
+      }
+      i += 1
+    }
+    return 0
+  }
+  let i = pos
+  if b == '-' {
+    i += 1
+  }
+  let dig_start = i
+  while i < n && jr_is_digit(data[i]) {
+    i += 1
+  }
+  if i == dig_start {
+    return 0
+  }
+  i
+}
+
+// Match leadingID: ^\s*\{\s*(?:"jsonrpc"\s*:\s*"2\.0"\s*,\s*)?"id"\s*:\s*(-?\d+|"[^"\\]*")\s*,
+// Writes matched ID into `out` and returns len (>0), 0 if no match/invalid, -1 if fallback needed.
+priv fn jr_extract_leading(head: [u8], mut out: [u8]) -> i64 {
+  let n = head.len()
+  let i: u64 = 0
+  while i < n && jr_is_ws(head[i]) {
+    i += 1
+  }
+  if i >= n || head[i] != '{' {
+    return 0
+  }
+  i += 1
+  while i < n && jr_is_ws(head[i]) {
+    i += 1
+  }
+
+  // Optional "jsonrpc" : "2.0" ,
+  if jr_match_lit(head, i, "\"jsonrpc\"") {
+    let save = i
+    i += 9
+    while i < n && jr_is_ws(head[i]) {
+      i += 1
+    }
+    if i < n && head[i] == ':' {
+      i += 1
+      while i < n && jr_is_ws(head[i]) {
+        i += 1
+      }
+      if jr_match_lit(head, i, "\"2.0\"") {
+        i += 5
+        while i < n && jr_is_ws(head[i]) {
+          i += 1
+        }
+        if i < n && head[i] == ',' {
+          i += 1
+          while i < n && jr_is_ws(head[i]) {
+            i += 1
+          }
+        } else {
+          i = save
+        }
+      } else {
+        i = save
+      }
+    } else {
+      i = save
+    }
+  }
+
+  if !jr_match_lit(head, i, "\"id\"") {
+    return 0
+  }
+  i += 4
+  while i < n && jr_is_ws(head[i]) {
+    i += 1
+  }
+  if i >= n || head[i] != ':' {
+    return 0
+  }
+  i += 1
+  while i < n && jr_is_ws(head[i]) {
+    i += 1
+  }
+  let val_start = i
+  let val_end = jr_scan_id_val(head, val_start)
+  if val_end == 0 {
+    return 0
+  }
+  i = val_end
+  while i < n && jr_is_ws(head[i]) {
+    i += 1
+  }
+  if i >= n || head[i] != ',' {
+    return 0
+  }
+
+  let valid = jr_valid_id_token(head, val_start, val_end)
+  if valid <= 0 {
+    return valid.to_i64()
+  }
+  let vlen = val_end - val_start
+  if vlen > out.len() {
+    return -1
+  }
+  let k: u64 = 0
+  while k < vlen {
+    out[k] = head[val_start + k]
+    k += 1
+  }
+  vlen.to_i64()
+}
+
+// Match trailingID: ,\s*"id"\s*:\s*(-?\d+|"[^"\\]*")\s*\}\s*$
+priv fn jr_extract_trailing(tail: [u8], mut out: [u8]) -> i64 {
+  let n = tail.len()
+  let end = n
+  while end > 0 && jr_is_ws(tail[end - 1]) {
+    end -= 1
+  }
+  if end == 0 || tail[end - 1] != '}' {
+    return 0
+  }
+  end -= 1
+  while end > 0 && jr_is_ws(tail[end - 1]) {
+    end -= 1
+  }
+  if end == 0 {
+    return 0
+  }
+
+  // Scan backwards over ID value
+  let val_end = end
+  let val_start: u64 = 0
+  if tail[val_end - 1] == '"' {
+    if val_end < 2 {
+      return 0
+    }
+    let j = val_end - 2
+    let found = false
+    while true {
+      let c = tail[j]
+      if c == '\\' {
+        return 0
+      }
+      if c == '"' {
+        val_start = j
+        found = true
+        break
+      }
+      if j == 0 {
+        break
+      }
+      j -= 1
+    }
+    if !found {
+      return 0
+    }
+  } else if jr_is_digit(tail[val_end - 1]) {
+    let j = val_end - 1
+    while j > 0 && jr_is_digit(tail[j - 1]) {
+      j -= 1
+    }
+    if j > 0 && tail[j - 1] == '-' {
+      j -= 1
+    }
+    val_start = j
+  } else {
+    return 0
+  }
+
+  // Scan backwards over \s* : \s* "id" \s* ,
+  let p = val_start
+  while p > 0 && jr_is_ws(tail[p - 1]) {
+    p -= 1
+  }
+  if p == 0 || tail[p - 1] != ':' {
+    return 0
+  }
+  p -= 1
+  while p > 0 && jr_is_ws(tail[p - 1]) {
+    p -= 1
+  }
+  if p < 4 || !jr_match_lit(tail, p - 4, "\"id\"") {
+    return 0
+  }
+  p -= 4
+  while p > 0 && jr_is_ws(tail[p - 1]) {
+    p -= 1
+  }
+  if p == 0 || tail[p - 1] != ',' {
+    return 0
+  }
+
+  let valid = jr_valid_id_token(tail, val_start, val_end)
+  if valid <= 0 {
+    return valid.to_i64()
+  }
+  let vlen = val_end - val_start
+  if vlen > out.len() {
+    return -1
+  }
+  let k: u64 = 0
+  while k < vlen {
+    out[k] = tail[val_start + k]
+    k += 1
+  }
+  vlen.to_i64()
+}
+
+/// Extract raw JSON request ID from head/tail windows of an oversized JSON-RPC message.
+/// Returns >0 (bytes written to `out`), 0 (not found -> caller uses "null"), or -1 (fallback).
+pub fn oversized_message_id(head: [u8], tail: [u8], mut out: [u8]) -> i64 {
+  let n = jr_extract_leading(head, mut out)
+  if n != 0 {
+    return n
+  }
+  jr_extract_trailing(tail, mut out)
+}
+
+@export("gabs_oversized_message_id")
+pub fn gabs_oversized_message_id(head: [u8], tail: [u8], mut out: [u8]) -> i64 {
+  oversized_message_id(head, tail, mut out)
+}

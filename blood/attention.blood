@@ -1,0 +1,163 @@
+// Zero-allocation attention-gate bypass tag and tool-name token matcher.
+
+priv fn att_lower(b: u8) -> u8 {
+  if b >= 'A' && b <= 'Z' {
+    b + 32
+  } else {
+    b
+  }
+}
+
+priv fn att_is_space(b: u8) -> bool {
+  b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn att_is_sep(b: u8) -> bool {
+  b == '/' || b == '.' || b == '_' || b == '-' || b == ':' || b == ' '
+}
+
+// Compare data[start..end] (lowercasing ASCII and treating '-' as '_') against lowercase target.
+priv fn att_eq_norm(data: [u8], start: u64, end: u64, target: str) -> bool {
+  let tlen = target.len()
+  if end - start != tlen {
+    return false
+  }
+  let i: u64 = 0
+  while i < tlen {
+    let c = att_lower(data[start + i])
+    let c2 = if c == '-' { '_' } else { c }
+    if c2 != target.byte(i) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+/// Reports whether `tag` matches one of GABS's recognized attention-bypass tags.
+/// Returns 1 if bypass, 0 if not, -1 if non-ASCII whitespace requires Go fallback.
+pub fn is_attention_bypass_tag(tag: [u8]) -> i32 {
+  let n = tag.len()
+  let start: u64 = 0
+  while start < n && att_is_space(tag[start]) {
+    start += 1
+  }
+  let end = n
+  while end > start && att_is_space(tag[end - 1]) {
+    end -= 1
+  }
+  while start < end && (tag[start] == '_' || tag[start] == '-') {
+    start += 1
+  }
+  while end > start && (tag[end - 1] == '_' || tag[end - 1] == '-') {
+    end -= 1
+  }
+  if start >= end {
+    return 0
+  }
+  let len = end - start
+  if len == 6 {
+    if att_eq_norm(tag, start, end, "health") || att_eq_norm(tag, start, end, "status") {
+      return 1
+    }
+    return 0
+  }
+  if len == 9 {
+    if att_eq_norm(tag, start, end, "lifecycle") || att_eq_norm(tag, start, end, "read_only") || att_eq_norm(tag, start, end, "telemetry") {
+      return 1
+    }
+    return 0
+  }
+  if len == 10 {
+    if att_eq_norm(tag, start, end, "diagnostic") {
+      return 1
+    }
+    return 0
+  }
+  if len == 11 {
+    if att_eq_norm(tag, start, end, "diagnostics") || att_eq_norm(tag, start, end, "observation") {
+      return 1
+    }
+    return 0
+  }
+  if len == 16 {
+    if att_eq_norm(tag, start, end, "attention_bypass") {
+      return 1
+    }
+    return 0
+  }
+  0
+}
+
+priv fn is_bypass_name_token(data: [u8], start: u64, end: u64) -> bool {
+  let len = end - start
+  if len == 3 {
+    return att_eq_norm(data, start, end, "log")
+  }
+  if len == 4 {
+    return att_eq_norm(data, start, end, "idle") ||
+      att_eq_norm(data, start, end, "logs") ||
+      att_eq_norm(data, start, end, "ping")
+  }
+  if len == 5 {
+    return att_eq_norm(data, start, end, "ready")
+  }
+  if len == 6 {
+    return att_eq_norm(data, start, end, "health") ||
+      att_eq_norm(data, start, end, "status")
+  }
+  if len == 7 {
+    return att_eq_norm(data, start, end, "journal")
+  }
+  if len == 9 {
+    return att_eq_norm(data, start, end, "attention") ||
+      att_eq_norm(data, start, end, "operation") ||
+      att_eq_norm(data, start, end, "telemetry")
+  }
+  if len == 10 {
+    return att_eq_norm(data, start, end, "diagnostic") ||
+      att_eq_norm(data, start, end, "operations")
+  }
+  if len == 11 {
+    return att_eq_norm(data, start, end, "diagnostics")
+  }
+  false
+}
+
+/// Reports whether a single tool name contains a recognized diagnostic/lifecycle
+/// attention-bypass token. Returns 1 if bypass, 0 otherwise.
+pub fn should_bypass_attention_name(name: [u8]) -> i32 {
+  let n = name.len()
+  let i: u64 = 0
+  while i < n {
+    // Skip separators and whitespace
+    while i < n && (att_is_sep(name[i]) || att_is_space(name[i])) {
+      i += 1
+    }
+    if i >= n {
+      break
+    }
+    let start = i
+    while i < n && !att_is_sep(name[i]) {
+      i += 1
+    }
+    let end = i
+    while end > start && att_is_space(name[end - 1]) {
+      end -= 1
+    }
+    if start < end && is_bypass_name_token(name, start, end) {
+      return 1
+    }
+  }
+  0
+}
+
+@export("gabs_is_attention_bypass_tag")
+pub fn gabs_is_attention_bypass_tag(tag: [u8]) -> i32 {
+  is_attention_bypass_tag(tag)
+}
+
+@export("gabs_should_bypass_attention_name")
+pub fn gabs_should_bypass_attention_name(name: [u8]) -> i32 {
+  should_bypass_attention_name(name)
+}

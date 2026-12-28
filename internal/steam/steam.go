@@ -84,24 +84,13 @@ func LibraryFolders() ([]string, error) {
 		baseLibrary := filepath.Clean(filepath.Dir(filepath.Dir(manifestPath)))
 		addLibrary(&libraries, seen, baseLibrary)
 
-		parsed, err := parseVDF(data)
+		paths, err := extractVDFLibraryPaths(data)
 		if err != nil {
 			readErrors = append(readErrors, fmt.Sprintf("%s: %v", manifestPath, err))
 			continue
 		}
-
-		root := parsed
-		if nested, ok := nestedMap(parsed, "libraryfolders"); ok {
-			root = nested
-		}
-		for _, value := range root {
-			folder, ok := value.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if path, ok := stringValue(folder, "path"); ok {
-				addLibrary(&libraries, seen, path)
-			}
+		for _, path := range paths {
+			addLibrary(&libraries, seen, path)
 		}
 	}
 

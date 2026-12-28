@@ -1,0 +1,126 @@
+priv fn is_ascii_alpha(b: u8) -> bool {
+  (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_openai_char(b: u8) -> bool {
+  is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+pub fn validate_openai_tool_name(name: [u8]) -> i32 {
+  let n = name.len()
+  if n == 0 || n > 64 {
+    return 0
+  }
+  if !is_ascii_alpha(name[0]) {
+    return 0
+  }
+  let i: u64 = 1
+  while i < n {
+    if !is_openai_char(name[i]) {
+      return 0
+    }
+    i += 1
+  }
+  1
+}
+
+pub fn normalize_openai_tool_name(input: [u8], max_len_in: i64, mut out: [u8]) -> i64 {
+  let max_len: u64 = if max_len_in <= 0 { 64 } else { max_len_in.to_u64() }
+  let out_cap = out.len()
+  if out_cap < max_len {
+    return -1
+  }
+
+  let w: u64 = 0
+  let pending_us = false
+  let i: u64 = 0
+  let n = input.len()
+  while i < n {
+    let b = input[i]
+    if is_openai_char(b) && b != '_' {
+      if pending_us && w > 0 {
+        if w < out_cap {
+          out[w] = '_'
+        }
+        w += 1
+      }
+      pending_us = false
+      if w < out_cap {
+        out[w] = b
+      }
+      w += 1
+    } else {
+      if w > 0 {
+        pending_us = true
+      }
+    }
+    i += 1
+  }
+
+  if w == 0 {
+    let fallback = "tool"
+    let flen: u64 = if max_len < 4 { max_len } else { 4 }
+    let k: u64 = 0
+    while k < flen {
+      out[k] = fallback.byte(k)
+      k += 1
+    }
+    return flen.to_i64()
+  }
+
+  let cur_len = w
+  if cur_len > max_len {
+    let trunc_len = max_len
+    let half = max_len / 2
+    let j: u64 = trunc_len
+    let found_us = false
+    let us_pos: u64 = 0
+    while j > half {
+      j -= 1
+      if out[j] == '_' {
+        us_pos = j
+        found_us = true
+        break
+      }
+    }
+    if found_us && us_pos > half {
+      cur_len = us_pos
+    } else {
+      cur_len = trunc_len
+    }
+  }
+
+  if cur_len > 0 && !is_ascii_alpha(out[0]) {
+    let prefix_len: u64 = 5
+    let new_len = cur_len + prefix_len
+    let final_len = if new_len > max_len { max_len } else { new_len }
+    if final_len > prefix_len {
+      let copy_len = final_len - prefix_len
+      let idx = copy_len
+      while idx > 0 {
+        idx -= 1
+        out[idx + prefix_len] = out[idx]
+      }
+    }
+    let pfx = "tool_"
+    let p_write = if final_len < prefix_len { final_len } else { prefix_len }
+    let k: u64 = 0
+    while k < p_write {
+      out[k] = pfx.byte(k)
+      k += 1
+    }
+    cur_len = final_len
+  }
+
+  cur_len.to_i64()
+}
+
+@export("gabs_validate_openai_tool_name")
+pub fn gabs_validate_openai_tool_name(name: [u8]) -> i32 {
+  validate_openai_tool_name(name)
+}
+
+@export("gabs_normalize_openai_tool_name")
+pub fn gabs_normalize_openai_tool_name(input: [u8], max_len_in: i64, mut out: [u8]) -> i64 {
+  normalize_openai_tool_name(input, max_len_in, mut out)
+}

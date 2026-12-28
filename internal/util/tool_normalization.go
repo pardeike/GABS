@@ -3,6 +3,8 @@ package util
 import (
 	"regexp"
 	"strings"
+
+	"github.com/pardeike/gabs/internal/bloodaccel"
 )
 
 // ToolNameNormalizationResult contains both normalized and original tool names
@@ -21,6 +23,14 @@ type ToolNameNormalizationResult struct {
 // - Keeps only alphanumeric characters, underscores, and hyphens
 // - Preserves the original name for reference
 func NormalizeToolNameForOpenAI(originalName string, maxLength int) ToolNameNormalizationResult {
+	if normalized, ok := bloodaccel.NormalizeOpenAIToolName(originalName, maxLength); ok {
+		return ToolNameNormalizationResult{
+			NormalizedName: normalized,
+			OriginalName:   originalName,
+			WasNormalized:  normalized != originalName,
+		}
+	}
+
 	if maxLength <= 0 {
 		maxLength = 64 // OpenAI default limit
 	}
@@ -95,6 +105,9 @@ func NormalizeToolNameForOpenAI(originalName string, maxLength int) ToolNameNorm
 
 // ValidateOpenAIToolName checks if a tool name meets OpenAI API requirements
 func ValidateOpenAIToolName(name string) bool {
+	if valid, ok := bloodaccel.ValidateOpenAIToolName(name); ok {
+		return valid
+	}
 	if len(name) == 0 || len(name) > 64 {
 		return false
 	}

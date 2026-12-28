@@ -1,0 +1,367 @@
+// Single-pass zero-allocation Valve VDF (KeyValues) streaming parser.
+// Validates full VDF syntax while extracting target fields directly into
+// caller-supplied buffers, skipping large nested subtrees like "apps".
+
+priv fn is_vdf_space(b: u8) -> bool {
+  b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+// Token kinds returned by read_vdf_token:
+//   0 = EOF
+//   1 = '{'
+//   2 = '}'
+//   3 = string/atom token
+//  -2 = unterminated block comment
+//  -3 = unterminated quoted string
+
+priv fn skip_vdf_ws_and_comments(data: [u8], mut pos: u64) -> i32 {
+  let n = data.len()
+  while pos < n {
+    let b = data[pos]
+    if is_vdf_space(b) {
+      pos += 1
+      continue
+    }
+    if b == '/' && pos + 1 < n {
+      let next = data[pos + 1]
+      if next == '/' {
+        pos += 2
+        while pos < n && data[pos] != '\n' {
+          pos += 1
+        }
+        continue
+      }
+      if next == '*' {
+        pos += 2
+        let closed = false
+        while pos + 1 < n {
+          if data[pos] == '*' && data[pos + 1] == '/' {
+            pos += 2
+            closed = true
+            break
+          }
+          pos += 1
+        }
+        if !closed {
+          return -2
+        }
+        continue
+      }
+    }
+    break
+  }
+  0
+}
+
+// Read one VDF token.
+// If capture_out is true and token is a string/atom, unescapes into out[out_pos..],
+// updating out_pos; returns -1 if out is full.
+// Returns: 0=EOF, 1='{', 2='}', 3=string, <0=error.
+priv fn read_vdf_token(
+  data: [u8],
+  mut pos: u64,
+  capture: bool,
+  mut out: [u8],
+  mut out_pos: u64,
+  mut tok_start: u64,
+  mut tok_end: u64,
+) -> i32 {
+  let ws_err = skip_vdf_ws_and_comments(data, mut pos)
+  if ws_err < 0 {
+    return ws_err
+  }
+  let n = data.len()
+  if pos >= n {
+    return 0
+  }
+  let b = data[pos]
+  if b == '{' {
+    pos += 1
+    return 1
+  }
+  if b == '}' {
+    pos += 1
+    return 2
+  }
+  if b == '"' {
+    pos += 1
+    tok_start = pos
+    let closed = false
+    while pos < n {
+      let c = data[pos]
+      if c == '"' {
+        tok_end = pos
+        pos += 1
+        closed = true
+        break
+      }
+      if c == '\\' && pos + 1 < n {
+        let nxt = data[pos + 1]
+        if nxt == '"' || nxt == '\\' {
+          if capture {
+            if out_pos >= out.len() {
+              return -1
+            }
+            out[out_pos] = nxt
+            out_pos += 1
+          }
+          pos += 2
+          continue
+        }
+      }
+      if capture {
+        if out_pos >= out.len() {
+          return -1
+        }
+        out[out_pos] = c
+        out_pos += 1
+      }
+      pos += 1
+    }
+    if !closed {
+      return -3
+    }
+    return 3
+  }
+
+  // Unquoted atom
+  tok_start = pos
+  while pos < n {
+    let c = data[pos]
+    if is_vdf_space(c) || c == '{' || c == '}' {
+      break
+    }
+    if capture {
+      if out_pos >= out.len() {
+        return -1
+      }
+      out[out_pos] = c
+      out_pos += 1
+    }
+    pos += 1
+  }
+  tok_end = pos
+  3
+}
+
+priv fn slice_eq_str(data: [u8], start: u64, end: u64, target: str) -> bool {
+  let tlen = target.len()
+  if end - start != tlen {
+    return false
+  }
+  let i: u64 = 0
+  while i < tlen {
+    if data[start + i] != target.byte(i) {
+      return false
+    }
+    i += 1
+  }
+  true
+}
+
+// Skip a nested VDF object body (called right after '{'), validating syntax.
+priv fn skip_vdf_object(data: [u8], mut pos: u64, mut scratch: [u8]) -> i32 {
+  let depth: u64 = 1
+  let expect_value = false
+  let ts: u64 = 0
+  let te: u64 = 0
+  let dummy: u64 = 0
+  while depth > 0 {
+    let kind = read_vdf_token(data, mut pos, false, mut scratch, mut dummy, mut ts, mut te)
+    if kind < 0 {
+      return kind
+    }
+    if kind == 0 {
+      // Unclosed object is accepted by Go's parseVDFObject unless a key is missing its value.
+      if expect_value {
+        return -5
+      }
+      return 0
+    }
+    if !expect_value {
+      if kind == 2 {
+        depth -= 1
+        continue
+      }
+      if kind == 1 {
+        return -4
+      }
+      // Key token
+      expect_value = true
+    } else {
+      if kind == 1 {
+        depth += 1
+        expect_value = false
+        continue
+      }
+      if kind == 2 {
+        return -5
+      }
+      // String value
+      expect_value = false
+    }
+  }
+  0
+}
+
+// Scan a single folder object body (called right after '{') and extract any "path" string value.
+// Returns 0 on success, -1 if `out` is too small, or < -1 on VDF syntax error.
+priv fn scan_vdf_folder_object(data: [u8], mut pos: u64, mut out: [u8], mut out_pos: u64) -> i32 {
+  let ts: u64 = 0
+  let te: u64 = 0
+  let dummy: u64 = 0
+  while true {
+    let ik = read_vdf_token(data, mut pos, false, mut out, mut dummy, mut ts, mut te)
+    if ik < 0 {
+      return ik
+    }
+    if ik == 0 || ik == 2 {
+      return 0
+    }
+    if ik == 1 {
+      return -4
+    }
+    let is_path = slice_eq_str(data, ts, te, "path")
+    if is_path {
+      let start_out = out_pos
+      let iv = read_vdf_token(data, mut pos, true, mut out, mut out_pos, mut ts, mut te)
+      if iv < 0 {
+        return iv
+      }
+      if iv == 0 || iv == 2 {
+        return -5
+      }
+      if iv == 1 {
+        out_pos = start_out
+        let sk = skip_vdf_object(data, mut pos, mut out)
+        if sk < 0 {
+          return sk
+        }
+        continue
+      }
+      if out_pos >= out.len() {
+        return -1
+      }
+      out[out_pos] = 0
+      out_pos += 1
+    } else {
+      let iv = read_vdf_token(data, mut pos, false, mut out, mut dummy, mut ts, mut te)
+      if iv < 0 {
+        return iv
+      }
+      if iv == 0 || iv == 2 {
+        return -5
+      }
+      if iv == 1 {
+        let sk = skip_vdf_object(data, mut pos, mut out)
+        if sk < 0 {
+          return sk
+        }
+      }
+    }
+  }
+  0
+}
+
+// Scan a "libraryfolders" object body (called right after '{') for folder sub-objects.
+priv fn scan_vdf_libraryfolders_body(data: [u8], mut pos: u64, mut out: [u8], mut out_pos: u64) -> i32 {
+  let ts: u64 = 0
+  let te: u64 = 0
+  let dummy: u64 = 0
+  while true {
+    let fk = read_vdf_token(data, mut pos, false, mut out, mut dummy, mut ts, mut te)
+    if fk < 0 {
+      return fk
+    }
+    if fk == 0 || fk == 2 {
+      return 0
+    }
+    if fk == 1 {
+      return -4
+    }
+    let fv = read_vdf_token(data, mut pos, false, mut out, mut dummy, mut ts, mut te)
+    if fv < 0 {
+      return fv
+    }
+    if fv == 0 || fv == 2 {
+      return -5
+    }
+    if fv == 1 {
+      let err = scan_vdf_folder_object(data, mut pos, mut out, mut out_pos)
+      if err < 0 {
+        return err
+      }
+    }
+  }
+  0
+}
+
+/// Extract library folder `path` values from a Steam `libraryfolders.vdf` file.
+/// Recognizes a `"libraryfolders"` block at any top-level key position (matching
+/// Go's map lookup), or falls back to top-level folder objects when unwrapped.
+/// Writes NUL-separated unescaped paths into `out`.
+/// Returns total bytes written (>= 0), -1 if `out` is too small, or < -1 on VDF syntax error.
+pub fn vdf_extract_library_paths(data: [u8], mut out: [u8]) -> i64 {
+  let pos: u64 = 0
+  let out_pos: u64 = 0
+  let found_wrapper = false
+  let ts: u64 = 0
+  let te: u64 = 0
+  let dummy: u64 = 0
+
+  while true {
+    let k = read_vdf_token(data, mut pos, false, mut out, mut dummy, mut ts, mut te)
+    if k < 0 {
+      return k.to_i64()
+    }
+    if k == 0 {
+      break
+    }
+    if k == 2 {
+      return -6
+    }
+    if k == 1 {
+      return -4
+    }
+
+    let is_wrapper = slice_eq_str(data, ts, te, "libraryfolders")
+    let v = read_vdf_token(data, mut pos, false, mut out, mut dummy, mut ts, mut te)
+    if v < 0 {
+      return v.to_i64()
+    }
+    if v == 0 || v == 2 {
+      return -5
+    }
+    if v == 3 {
+      continue
+    }
+
+    // v == 1: nested object
+    if is_wrapper {
+      // Preceding unwrapped paths (if any) are discarded once a "libraryfolders" block is found.
+      out_pos = 0
+      found_wrapper = true
+      let err = scan_vdf_libraryfolders_body(data, mut pos, mut out, mut out_pos)
+      if err < 0 {
+        return err.to_i64()
+      }
+    } else if !found_wrapper {
+      let err = scan_vdf_folder_object(data, mut pos, mut out, mut out_pos)
+      if err < 0 {
+        return err.to_i64()
+      }
+    } else {
+      let err = skip_vdf_object(data, mut pos, mut out)
+      if err < 0 {
+        return err.to_i64()
+      }
+    }
+  }
+
+  out_pos.to_i64()
+}
+
+@export("gabs_vdf_extract_library_paths")
+pub fn gabs_vdf_extract_library_paths(data: [u8], mut out: [u8]) -> i64 {
+  vdf_extract_library_paths(data, mut out)
+}
