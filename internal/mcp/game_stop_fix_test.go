@@ -306,6 +306,8 @@ func TestGameStopFix(t *testing.T) {
 		// Create a Steam game config WITH stopProcessName
 		gamesConfigWithProcessName := &config.GamesConfig{
 			Version: "1.0",
+			// The game never appears, so don't sit through the 60 s Steam default.
+			Timeouts: &config.TimeoutsConfig{Startup: &config.StartupTimeoutsConfig{ProcessStartSeconds: 1}},
 			Games: map[string]config.GameConfig{
 				"steam-with-tracking": {
 					ID:              "steam-with-tracking",

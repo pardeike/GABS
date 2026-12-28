@@ -32,6 +32,8 @@ func TestDoubleCheckGameStatusFix(t *testing.T) {
 
 	gamesConfig := &config.GamesConfig{
 		Games: make(map[string]config.GameConfig),
+		// The game never appears, so don't sit through the 60 s Steam default.
+		Timeouts: &config.TimeoutsConfig{Startup: &config.StartupTimeoutsConfig{ProcessStartSeconds: 1}},
 	}
 	gamesConfig.AddGame(adventureGame)
 
